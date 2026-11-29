@@ -131,7 +131,7 @@ struct CommonFlags {
     #[arg(long = "allow-net", value_name = "HOST")]
     allow_net: Vec<String>,
 
-    /// Permit connections to loopback/private/link-local IPs (off by default).
+    /// Permit connections to loopback/private/link-local and cloud-metadata IPs (off by default).
     #[arg(long = "allow-private")]
     allow_private: bool,
 

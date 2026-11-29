@@ -48,6 +48,7 @@ One binary, two modes, one shared core:
 | `src/units.rs` | `parse_size` (binary, ×1024) and `parse_duration` for clap. |
 | `src/capabilities/` | One submodule per `lur.*` table; `mod.rs::install` orchestrates. |
 | `src/capabilities/storage/` | Backend seam: `Backend`/`Transaction` enums (`Sqlite`/`Postgres`), lazy `Shared` handle, `ExecResult`; `sqlite.rs` and `postgres.rs` own all backend-specific SQL, binding, row mapping, transactions, and kv. |
+| `src/capabilities/http/redirect.rs` | Follows `lur.http` redirects: policy check per hop, method rewrite, headers bound to an origin. |
 | `src/capabilities/db.rs` | `lur.db` (`exec`/`query`/`tx`) over `storage::Backend`; hands `storage::Shared` to `kv`. |
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
@@ -82,6 +83,9 @@ Both modes build VMs via [`runtime::build_lua`](src/runtime.rs). Order is load-b
   `loadstring`/`getfenv`/`setfenv` can't reach `io`/`os`; they are stripped for least surface
   and to stop global bleed on pooled VMs. A policy-gated `require` via mlua's
   `create_require_function` is the natural future replacement for dropping it.
+- **User scripts load as text only**, through `runtime::script_chunk`, in both modes. Luau
+  does not verify bytecode, and by default mlua takes a chunk for bytecode when its first
+  bytes look like it. Only chunks `lur` compiles itself load as binary (`raise.rs`).
 - **Every table under `lur` is frozen, not just `lur`**, because otherwise one request could
   tamper with later ones on a pooled VM (e.g. forge `lur.validate.try`). The explicit
   per-capability freeze costs ~+2% on `vm_cold_start`. Rejected: a generic recursive walk
@@ -166,8 +170,10 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   after the check cannot lead out of the root.
 - **`lur.http`** checks every request and redirect hop against the net allowlist, uses a DNS
   resolver rejecting loopback/private/link-local IPs unless `--allow-private` (SSRF guard),
-  caps redirects (10) and the buffered body (`--max-http-body`), and always verifies TLS.
-  IP literals bypass the resolver, so `url_allowed` is their sole private-IP check; system
+  caps a call at 10 requests (redirects included) and the buffered body (`--max-http-body`),
+  and always verifies TLS. Redirects are followed by `http/redirect.rs`, not reqwest: each
+  hop is built from the one before, so credentials and `Host` dropped on leaving an origin
+  stay dropped. IP literals bypass the resolver, so `url_allowed` is their sole private-IP check; system
   proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are ignored on purpose: through a
   proxy the name is resolved remotely and bypasses the resolver.
 - **`lur.env`** returns `nil` for both denied and unset, so it isn't an existence oracle.

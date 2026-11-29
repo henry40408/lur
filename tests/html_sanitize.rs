@@ -57,6 +57,29 @@ fn relative_urls_are_resolved_against_base() {
 }
 
 #[test]
+fn a_base_with_another_scheme_is_refused() {
+    for base in [
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "file:///etc/",
+        "ftp://h/d/",
+        "mailto:a@e.com",
+    ] {
+        let err = fails(&format!(
+            "lur.html.sanitize('<a href=\"#f\">x</a>', {{ base = '{base}' }})"
+        ));
+        assert!(
+            err.contains("base must be an http or https URL"),
+            "{base}: {err}"
+        );
+    }
+    run(r#"
+        local out = lur.html.sanitize('<a href="x">x</a>', { base = "HTTP://e.com/" })
+        assert(out:find('href="http://e.com/x"', 1, true), out)
+    "#);
+}
+
+#[test]
 fn broken_markup_is_repaired_and_text_escaped() {
     run(r#"
         local out = lur.html.sanitize("<p>1 < 2 & <b>bold")

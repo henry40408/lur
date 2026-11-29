@@ -164,3 +164,22 @@ fn timeout_cannot_be_swallowed_by_a_pcall_loop() {
         .expect_err("pcall-loop must not outlive the deadline");
     assert!(matches!(err, RunError::Timeout), "got {err:?}");
 }
+
+#[test]
+fn a_script_is_never_loaded_as_bytecode() {
+    // mlua takes a chunk for bytecode from a first byte below TAB, or from some
+    // first and second byte pairs.
+    let single = ('\0'..'\t').map(String::from);
+    let pairs = ["\t\u{1}", "\n\u{2}", "\u{b}\u{3}"].map(String::from);
+    for source in single.chain(pairs) {
+        let rt = Runtime::new().expect("runtime builds");
+        for result in [
+            rt.run(&source),
+            rt.run_with_timeout(&source, Duration::from_secs(5)),
+            rt.run_to_exit_code(&source, None).map(drop),
+        ] {
+            let err = result.expect_err("not a script").to_string();
+            assert!(err.contains("binary chunk"), "{source:?}: {err}");
+        }
+    }
+}

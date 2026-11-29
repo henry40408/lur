@@ -7,8 +7,9 @@
 //! allowlist sanitizer is security code where the long tail (mXSS, scheme tricks) is the whole
 //! job. Cost measured: +275 KB release (ammonia 4.1.4 shares `html5ever` 0.39 with `scraper`,
 //! so no second parser). Schemes are narrowed to `http`/`https`/`mailto` (ammonia's default
-//! also allows `ftp`, `tel`, `magnet`, …). Not done: custom tag/attribute allowlists and
-//! returning a node instead of a string.
+//! also allows `ftp`, `tel`, `magnet`, …), and `opts.base` to `http`/`https`: ammonia applies
+//! the scheme list to URLs as written, not to the result of resolving them. Not done: custom
+//! tag/attribute allowlists and returning a node instead of a string.
 
 use std::collections::HashSet;
 
@@ -39,12 +40,22 @@ pub fn install(lua: &Lua, html: &Table) -> Result<(), RunError> {
         let mut builder = Builder::default();
         builder.url_schemes(HashSet::from(["http", "https", "mailto"]));
         if let Some(base) = base {
-            let base = url::Url::parse(&base).map_err(|e| {
-                Error::runtime(format!("lur.html.sanitize: invalid base {base:?}: {e}"))
-            })?;
-            builder.url_relative(UrlRelative::RewriteWithBase(base));
+            builder.url_relative(UrlRelative::RewriteWithBase(parse_base(&base)?));
         }
         Ok(builder.clean(&text).to_string())
     })?;
     html.set("sanitize", f).map_err(RunError::from)
+}
+
+/// `ammonia` does not re-check a URL it resolved against the base, and such a
+/// URL takes the base's scheme, so the base is held to an allowlist here.
+fn parse_base(base: &str) -> mlua::Result<url::Url> {
+    let url = url::Url::parse(base)
+        .map_err(|e| Error::runtime(format!("lur.html.sanitize: invalid base {base:?}: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::runtime(format!(
+            "lur.html.sanitize: base must be an http or https URL, got {base:?}"
+        )));
+    }
+    Ok(url)
 }

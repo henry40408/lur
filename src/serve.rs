@@ -570,7 +570,7 @@ async fn warm_up_vm(
 ) -> Result<Warmed, RunError> {
     let registry = Registry::default();
     let (lua, deadline) = build_lua(config, Some(&registry))?;
-    let top = lua.load(source).set_name(chunk_name).exec_async();
+    let top = crate::runtime::script_chunk(&lua, source, chunk_name).exec_async();
     // No timeout here, but the same end-of-run cleanup.
     crate::runtime::with_timeout(&lua, &deadline, None, top)
         .await

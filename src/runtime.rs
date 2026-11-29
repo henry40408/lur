@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mlua::chunk::{Chunk, ChunkMode};
 use mlua::{Lua, MultiValue, Value, VmState};
 use thiserror::Error;
 
@@ -196,6 +197,13 @@ pub(crate) fn build_lua(
     Ok((lua, deadline))
 }
 
+/// The only way a user script is loaded: as text. Luau does not verify
+/// bytecode, and mlua would otherwise take a chunk for bytecode when its first
+/// bytes look like it.
+pub(crate) fn script_chunk<'a>(lua: &Lua, source: &'a str, name: &str) -> Chunk<'a> {
+    lua.load(source).set_name(name).set_mode(ChunkMode::Text)
+}
+
 /// A single sandboxed Luau VM (one-shot mode).
 pub struct Runtime {
     lua: Lua,
@@ -235,23 +243,11 @@ impl Runtime {
     }
 
     pub fn run(&self, source: &str) -> Result<(), RunError> {
-        self.guarded(
-            None,
-            self.lua
-                .load(source)
-                .set_name(&self.chunk_name)
-                .exec_async(),
-        )
+        self.guarded(None, self.chunk(source).exec_async())
     }
 
     pub fn run_with_timeout(&self, source: &str, timeout: Duration) -> Result<(), RunError> {
-        self.guarded(
-            Some(timeout),
-            self.lua
-                .load(source)
-                .set_name(&self.chunk_name)
-                .exec_async(),
-        )
+        self.guarded(Some(timeout), self.chunk(source).exec_async())
     }
 
     /// Map the top-level `return` to an exit code: a number → that
@@ -261,14 +257,19 @@ impl Runtime {
         source: &str,
         timeout: Option<Duration>,
     ) -> Result<i32, RunError> {
-        let values = self.guarded(
-            timeout,
-            self.lua
-                .load(source)
-                .set_name(&self.chunk_name)
-                .eval_async::<MultiValue>(),
-        )?;
+        // `eval` first tries `return <source>`, and Luau stops reading at a NUL,
+        // so a file starting with one would exit 0. Loading it as it is refuses it.
+        if source.starts_with('\0') {
+            self.chunk(source)
+                .into_function()
+                .map_err(RunError::Script)?;
+        }
+        let values = self.guarded(timeout, self.chunk(source).eval_async::<MultiValue>())?;
         Ok(exit_code_of(values))
+    }
+
+    fn chunk<'a>(&self, source: &'a str) -> Chunk<'a> {
+        script_chunk(&self.lua, source, &self.chunk_name)
     }
 
     /// Drive `fut` under both timeout layers: the interrupt kills
