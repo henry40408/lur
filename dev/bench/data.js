@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795951799373,
+  "lastUpdate": 1795952819044,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10577,6 +10577,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1567392,
             "range": "± 30387",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ef921c629acb162135dbd13daa9b718189f1c6b8",
+          "message": "fix(storage): restrict script SQL on SQLite connections (#264)\n\nEvery connection in the pool now runs in defensive mode with an authorizer,\nso that script SQL stays within the --db database.\n\n- Refuse ATTACH, DETACH, VACUUM INTO a file and the pragmas with a\n  process-wide or filesystem effect.\n- Remove the fts3_tokenizer SQL function.\n- Do not use a connection that cannot be restricted.\n\nBREAKING CHANGE: the statements above now raise an error.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T19:43:37+08:00",
+          "tree_id": "e44ada5cbf04a89ac91a3090a312cb4d7d53755f",
+          "url": "https://github.com/henry40408/lur/commit/ef921c629acb162135dbd13daa9b718189f1c6b8"
+        },
+        "date": 1795952818309,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 176602,
+            "range": "± 3350",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3161,
+            "range": "± 326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 251763,
+            "range": "± 12712",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 13439268,
+            "range": "± 197177",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2010125,
+            "range": "± 81335",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1227841,
+            "range": "± 101574",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1244722,
+            "range": "± 104195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2090878,
+            "range": "± 36896",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1101163,
+            "range": "± 31140",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1418383,
+            "range": "± 35130",
             "unit": "ns/iter"
           }
         ]
