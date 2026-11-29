@@ -18,7 +18,8 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use mlua::{Error, Lua, Table, Value};
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesText, Event};
@@ -265,16 +266,24 @@ fn read_enclosure(t: &Table, ctx: &str) -> mlua::Result<Option<Enclosure>> {
 
 // ---- writing ----
 
-fn timestamp(ms: i64) -> Result<DateTime<Utc>, String> {
-    DateTime::from_timestamp_millis(ms).ok_or_else(|| "timestamp out of range".to_owned())
+/// 0000-01-01T00:00:00Z. RFC 2822 (RSS) cannot write an earlier year.
+const YEAR_ZERO_MS: i64 = -62_167_219_200_000;
+
+fn timestamp(ms: i64) -> Result<Timestamp, String> {
+    Timestamp::from_millisecond(ms)
+        .ok()
+        .filter(|_| ms >= YEAR_ZERO_MS)
+        .ok_or_else(|| "timestamp out of range (0000-01-01 to 9999-12-30)".to_owned())
 }
 
 fn rfc3339(ms: i64) -> String {
-    timestamp(ms).map_or_default(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    timestamp(ms).map_or_default(|t| format!("{t:.0}"))
 }
 
 fn rfc2822(ms: i64) -> String {
-    timestamp(ms).map_or_default(|d| d.to_rfc2822())
+    timestamp(ms).map_or_default(|t| {
+        jiff::fmt::rfc2822::to_string(&t.to_zoned_datetime(TimeZone::UTC)).unwrap_or_default()
+    })
 }
 
 /// Drop characters XML 1.0 forbids; scraped content often has them. quick-xml

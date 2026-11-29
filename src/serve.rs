@@ -20,13 +20,12 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use cron::Schedule;
+use croner::Cron;
+use croner::parser::{CronParser, Seconds, Year};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TRANSFER_ENCODING};
@@ -35,6 +34,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response as HyperResponse};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -154,7 +155,7 @@ struct Router {
 /// `id` indexes every VM's cron-handler list.
 #[derive(Clone)]
 struct CronJob {
-    schedule: Schedule,
+    schedule: Cron,
     name: String,
     overlap: bool,
     timeout: Option<Duration>,
@@ -170,14 +171,53 @@ struct CronMeta {
     timeout_ms: Option<u64>,
 }
 
+/// Appended to a rejected spec: croner's own message rarely says what to write.
+const CRON_SPEC_HELP: &str = "expected `sec min hour dom mon dow [year]`; \
+     dow is 1-7 (1 = Sunday) or SUN-SAT, mon is 1-12 or JAN-DEC";
+
+/// lur's cron dialect: seconds required, optional year, day-of-month AND
+/// day-of-week, weekdays numbered from 1 = Sunday, `0/10` steps. croner's
+/// defaults differ, so dropping an option silently moves existing schedules.
+fn cron_parser() -> CronParser {
+    CronParser::builder()
+        .seconds(Seconds::Required)
+        .year(Year::Optional)
+        .dom_and_dow(true)
+        .alternative_weekdays(true)
+        .sloppy_ranges(true)
+        .build()
+}
+
+/// Besides what croner rejects, refuses two spellings it accepts but reads as a
+/// different schedule: it splits fields on whitespace, and counts `*/N` years
+/// from year 1.
+fn parse_cron_spec(spec: &str) -> Result<Cron, String> {
+    let fields: Vec<&str> = spec.split_whitespace().collect();
+    let joiners = [',', '-', '/'];
+    if fields
+        .iter()
+        .any(|f| f.starts_with(joiners) || f.ends_with(joiners))
+    {
+        return Err("a list, range or step must not contain spaces".to_owned());
+    }
+    let year = fields.get(6).copied().unwrap_or_default();
+    if year
+        .split(',')
+        .any(|item| matches!(item.split_once('/'), Some(("" | "*" | "?", _))))
+    {
+        return Err("a year step needs a start year, such as 2026/2".to_owned());
+    }
+    cron_parser().parse(spec).map_err(|e| e.to_string())
+}
+
 /// A bad spec (e.g. 5-field crontab) fails the load.
 fn build_cron_jobs(meta: &[CronMeta]) -> Result<Vec<CronJob>, RunError> {
     meta.iter()
         .enumerate()
         .map(|(id, m)| {
-            let schedule = Schedule::from_str(&m.spec).map_err(|e| {
+            let schedule = parse_cron_spec(&m.spec).map_err(|e| {
                 RunError::Script(mlua::Error::RuntimeError(format!(
-                    "lur.serve: invalid cron spec {:?}: {e}",
+                    "lur.serve: invalid cron spec {:?}: {e} ({CRON_SPEC_HELP})",
                     m.spec
                 )))
             })?;
@@ -735,10 +775,20 @@ async fn cron_loop(
 ) {
     let in_flight = Arc::new(AtomicBool::new(false));
     loop {
-        let Some(next) = job.schedule.upcoming(Utc).next() else {
-            return; // no further fires (e.g. a one-shot past spec)
+        let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
+        let next = match job.schedule.find_next_occurrence(&now, false) {
+            Ok(next) => next,
+            // A past or mistyped year loads fine, so say that it will not run.
+            Err(e) => {
+                warn!("cron[{}]: will not fire again: {e}", job.name);
+                return;
+            }
         };
-        let wait = (next - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+        let wait = next
+            .timestamp()
+            .duration_since(Timestamp::now())
+            .try_into()
+            .unwrap_or(Duration::ZERO);
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => return,
@@ -1647,6 +1697,59 @@ fn headers_from(table: &mlua::Table) -> mlua::Result<Vec<(HeaderName, HeaderValu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first fire of `spec` after Thursday 2026-01-01T00:00:00Z.
+    fn first_fire(spec: &str) -> String {
+        let from: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        parse_cron_spec(spec)
+            .unwrap()
+            .find_next_occurrence(&from.to_zoned_datetime(TimeZone::UTC), false)
+            .unwrap()
+            .timestamp()
+            .to_string()
+    }
+
+    #[test]
+    fn cron_dialect_numbers_weekdays_from_sunday_and_ands_day_fields() {
+        assert_eq!(first_fire("0 0 0 * * 1"), "2026-01-04T00:00:00Z");
+        assert_eq!(first_fire("0 0 0 * * SUN"), "2026-01-04T00:00:00Z");
+        assert_eq!(first_fire("0 0 0 13 * 6"), "2026-02-13T00:00:00Z");
+        assert_eq!(first_fire("0/10 * * * * *"), "2026-01-01T00:00:10Z");
+        assert_eq!(first_fire("0 0 0 1 JAN * 2030"), "2030-01-01T00:00:00Z");
+        assert_eq!(first_fire("0 0 0 1 1 * 2027/2"), "2027-01-01T00:00:00Z");
+        assert_eq!(first_fire("0 0 0 1 1 * 2026/2"), "2028-01-01T00:00:00Z");
+        assert!(parse_cron_spec("0 0 0 * * 0").is_err());
+    }
+
+    #[test]
+    fn cron_specs_croner_would_misread_are_rejected() {
+        let reason = |spec| parse_cron_spec(spec).unwrap_err();
+        for spec in [
+            "0 0 0 * * 1, 2",
+            "0 0 0 * * 2 ,4",
+            "0 0 0 * 1, 6 *",
+            "0 0 0 1 ,6 * *",
+            "0 0 0 * * 1 /2",
+            "0 /10 * * * *",
+            "0 0 0 1 */ 2 *",
+            "0 0 0 * * 1 - 5",
+            "0 0 0 * * 1- 5",
+            "0 0 0 * * MON -FRI",
+        ] {
+            assert_eq!(
+                reason(spec),
+                "a list, range or step must not contain spaces",
+                "{spec}"
+            );
+        }
+        for spec in [
+            "0 0 0 1 1 * */2",
+            "0 0 0 1 1 * 2030,?/5",
+            "0 0 0 1 1 * 2030,/5",
+        ] {
+            assert!(reason(spec).contains("start year"), "{spec}");
+        }
+    }
 
     #[test]
     fn percent_decode_keeps_raw_bytes_and_bad_escapes() {

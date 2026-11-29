@@ -76,6 +76,8 @@ assert(lur.time.format_rfc2822(0) == "Thu, 1 Jan 1970 00:00:00 +0000")
 assert(lur.time.format_rfc2822(ms, "+0800") == "Wed, 15 Nov 2023 06:13:20 +0800")
 assert(lur.time.format(ms, "%Y/%m/%d %H:%M", "Asia/Taipei") == "2023/11/15 06:13")
 assert(lur.time.format(ms, "%Y") == "2023")
+assert(lur.time.format(ms, "%Z", "Asia/Taipei") == "CST")
+assert(lur.time.format(123, "%f|%3f|%9f") == "123|123|123000000")
 "#);
 }
 
@@ -87,7 +89,7 @@ local function fails(f, needle)
   assert(not ok and tostring(err):find(needle, 1, true), tostring(err))
 end
 fails(function() lur.time.format_rfc3339(0, "Mars/Base") end, "unknown timezone")
-fails(function() lur.time.format(0, "%Q") end, "invalid format")
+fails(function() lur.time.format(0, "%J") end, "invalid format '%J': ")
 fails(function() lur.time.format_rfc3339("x") end, "lur.time.format_rfc3339")
 fails(function() lur.time.format_rfc3339(1.5) end, "integer")
 fails(function() lur.time.format_rfc3339(9e18) end, "out of range")
@@ -156,6 +158,69 @@ assert(T.try_parse("2024-03-10 02:30", nil, "America/New_York") == nil)
 assert(not pcall(T.try_parse, "1970-01-01", nil, "Mars/Base"))
 assert(not pcall(T.try_parse, "1970-01-01", "%"))
 assert(not pcall(T.try_parse, {}))
+"#);
+}
+
+#[test]
+fn time_parse_accepts_colon_offset_for_percent_z() {
+    run(r#"
+local T = lur.time
+local want = T.parse("2026-10-05T06:30:00Z")
+assert(T.parse("2026-10-05 14:30 +08:00", "%Y-%m-%d %H:%M %z") == want)
+assert(T.parse("%z 2026-10-05 14:30 +08:00", "%%z %Y-%m-%d %H:%M %z") == want)
+"#);
+}
+
+#[test]
+fn time_parse_reads_an_iana_name_from_the_text() {
+    run(r#"
+local T = lur.time
+local fmt = "%Y-%m-%d %H:%M %Q"
+assert(T.parse("2026-10-05 14:30 Asia/Taipei", fmt) == T.parse("2026-10-05T06:30:00Z"))
+local ok, err = pcall(T.parse, "2023-03-12 02:30 America/New_York", fmt)
+assert(not ok and tostring(err):find("does not exist", 1, true), tostring(err))
+local ok2, err2 = pcall(T.parse, "2023-03-12 02:30 Mars/Base", fmt)
+assert(not ok2 and tostring(err2):find("unknown timezone", 1, true), tostring(err2))
+"#);
+}
+
+#[test]
+fn time_parse_rfc2822_rejects_unknown_zone_names() {
+    run(r#"
+local T = lur.time
+local noon = T.parse("2026-01-01T12:00:00Z")
+local function at(zone) return "Thu, 1 Jan 2026 12:00:00 " .. zone end
+for _, zone in ipairs({ "GMT", "UT", "UTC", "Z", "+0000", "+0000 (CET)" }) do
+  assert(T.parse_rfc2822(at(zone)) == noon, zone)
+  assert(T.parse(at(zone)) == noon, zone)
+end
+assert(T.parse_rfc2822(at("EST")) == noon + 5 * 3600 * 1000)
+for _, zone in ipairs({ "CET", "cet", "CET (+0100)" }) do
+  for _, parse in ipairs({ T.parse_rfc2822, T.parse }) do
+    local ok, err = pcall(parse, at(zone))
+    assert(not ok and tostring(err):find("unknown time zone 'CET'", 1, true), tostring(err))
+  end
+  assert(T.try_parse(at(zone)) == nil, zone)
+end
+"#);
+}
+
+#[test]
+fn time_parse_errors_say_why() {
+    run(r#"
+local T = lur.time
+local function fails(f, needle)
+  local ok, err = pcall(f)
+  assert(not ok and tostring(err):find(needle, 1, true), tostring(err))
+end
+fails(function() T.parse("1 Jan 2026", "%d %B %Y") end, "does not match format '%d %B %Y': ")
+fails(function() T.parse("10:00", "%H:%M") end, "does not match format '%H:%M': ")
+for _, letter in ipairs({ "c", "q", "r", "X", "x", "Z" }) do
+  for _, fmt in ipairs({ "%" .. letter, "%^" .. letter, "%%%-5" .. letter }) do
+    fails(function() T.try_parse("x", fmt) end, "%" .. letter .. " can format a date but cannot parse one")
+  end
+end
+assert(T.try_parse("x", "%%x") == nil)
 "#);
 }
 

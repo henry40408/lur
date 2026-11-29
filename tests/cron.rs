@@ -53,3 +53,16 @@ fn invalid_cron_spec_fails_at_load() {
     );
     assert!(err.is_err(), "a 5-field spec must fail at load");
 }
+
+#[test]
+fn invalid_cron_spec_error_says_what_to_write() {
+    let Err(err) = Server::load(
+        "lur.serve.cron('0 0 0 * * Monday', function() end)",
+        RuntimeConfig::default(),
+    ) else {
+        panic!("full weekday names are not accepted");
+    };
+    let message = err.to_string();
+    assert!(message.contains("0 0 0 * * Monday"), "{message}");
+    assert!(message.contains("SUN-SAT"), "{message}");
+}

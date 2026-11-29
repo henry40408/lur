@@ -1,65 +1,49 @@
 //! Timezone-aware formatting and lenient parsing for `lur.time`.
 
-use std::str::FromStr;
-
-use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
-use chrono_tz::Tz as Iana;
+use jiff::civil::{DateTime, Time};
+use jiff::fmt::strtime::{BrokenDownTime, Config, PosixCustom};
+use jiff::fmt::temporal::DateTimePrinter;
+use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 use mlua::{Error, Lua, Table, Value};
 
 use crate::capabilities::argcheck;
 use crate::runtime::RunError;
 
 /// A timezone: UTC, a fixed offset (`+08:00`), or an IANA name (`Asia/Taipei`).
-#[derive(Clone, Copy)]
-enum Zone {
-    Fixed(FixedOffset),
-    Iana(Iana),
+fn parse_zone(text: &str) -> Result<TimeZone, String> {
+    if text.eq_ignore_ascii_case("utc") || text == "Z" {
+        return Ok(TimeZone::UTC);
+    }
+    if let Some(off) = parse_offset(text) {
+        return Ok(TimeZone::fixed(off));
+    }
+    TimeZone::get(text)
+        .map_err(|_e| format!("unknown timezone '{text}' (use an IANA name or +HH:MM)"))
 }
 
-impl Zone {
-    const UTC: Self = Self::Fixed(FixedOffset::east_opt(0).unwrap());
+fn at(zone: &TimeZone, ms: i64) -> Result<ZonedDateTime, String> {
+    let ts = Timestamp::from_millisecond(ms).map_err(|e| format!("timestamp out of range: {e}"))?;
+    Ok(ts.to_zoned_datetime(zone.clone()))
+}
 
-    fn parse(text: &str) -> Result<Self, String> {
-        if text.eq_ignore_ascii_case("utc") || text == "Z" {
-            return Ok(Self::UTC);
-        }
-        if let Some(off) = parse_offset(text) {
-            return Ok(Self::Fixed(off));
-        }
-        Iana::from_str(text)
-            .map(Self::Iana)
-            .map_err(|_e| format!("unknown timezone '{text}' (use an IANA name or +HH:MM)"))
+/// Interpret a wall-clock time in this zone; the earlier instant wins in a
+/// DST overlap, and a nonexistent (gap) time is an error.
+fn resolve(zone: &TimeZone, civil: DateTime) -> Result<i64, String> {
+    let ambiguous = zone.to_ambiguous_timestamp(civil);
+    if matches!(ambiguous.offset(), AmbiguousOffset::Gap { .. }) {
+        return Err(format!(
+            "local time '{civil}' does not exist in this timezone"
+        ));
     }
-
-    fn at(self, ms: i64) -> Result<DateTime<FixedOffset>, String> {
-        let utc = DateTime::<Utc>::from_timestamp_millis(ms)
-            .ok_or_else(|| "timestamp out of range".to_owned())?;
-        Ok(match self {
-            Self::Fixed(off) => utc.with_timezone(&off),
-            Self::Iana(tz) => utc.with_timezone(&tz).fixed_offset(),
-        })
-    }
-
-    /// Interpret a wall-clock time in this zone; the earlier instant wins in a
-    /// DST overlap, and a nonexistent (gap) time is an error.
-    fn resolve(self, naive: NaiveDateTime) -> Result<i64, String> {
-        let ms = match self {
-            Self::Fixed(off) => off
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|d| d.timestamp_millis()),
-            Self::Iana(tz) => tz
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|d| d.timestamp_millis()),
-        };
-        ms.ok_or_else(|| format!("local time '{naive}' does not exist in this timezone"))
-    }
+    ambiguous
+        .earlier()
+        .map(Timestamp::as_millisecond)
+        .map_err(|e| e.to_string())
 }
 
 /// `+08:00`, `-0500`, `+08`.
-fn parse_offset(text: &str) -> Option<FixedOffset> {
+fn parse_offset(text: &str) -> Option<Offset> {
     let (sign, rest) = match text.as_bytes().first()? {
         b'+' => (1, &text[1..]),
         b'-' => (-1, &text[1..]),
@@ -77,10 +61,10 @@ fn parse_offset(text: &str) -> Option<FixedOffset> {
         ),
         _ => return None,
     };
-    if m >= 60 {
+    if h >= 24 || m >= 60 {
         return None;
     }
-    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+    Offset::from_seconds(sign * (h * 3600 + m * 60)).ok()
 }
 
 fn str_arg(lua: &Lua, value: Value, fname: &str, n: usize) -> mlua::Result<String> {
@@ -99,12 +83,12 @@ fn str_arg(lua: &Lua, value: Value, fname: &str, n: usize) -> mlua::Result<Strin
 }
 
 /// Optional timezone argument; `nil` means UTC.
-fn zone_arg(lua: &Lua, value: Value, fname: &str, n: usize) -> mlua::Result<Zone> {
+fn zone_arg(lua: &Lua, value: Value, fname: &str, n: usize) -> mlua::Result<TimeZone> {
     if matches!(value, Value::Nil) {
-        return Ok(Zone::UTC);
+        return Ok(TimeZone::UTC);
     }
     let s = str_arg(lua, value, fname, n)?;
-    Zone::parse(&s).map_err(|e| Error::runtime(format!("{fname}: {e}")))
+    parse_zone(&s).map_err(|e| Error::runtime(format!("{fname}: {e}")))
 }
 
 fn ms_arg(value: Value, fname: &str) -> mlua::Result<i64> {
@@ -124,55 +108,148 @@ const NAIVE_DATETIME: &[&str] = &[
 ];
 const NAIVE_DATE: &[&str] = &["%Y-%m-%d", "%Y/%m/%d"];
 
-fn midnight(d: NaiveDate) -> NaiveDateTime {
-    d.and_hms_opt(0, 0, 0).expect("midnight is valid")
+/// `%c`/`%x` keep the C-locale output (`Tue Nov 14 22:13:20 2023`).
+fn strftime(zdt: &ZonedDateTime, fmt: &str) -> Result<String, String> {
+    let config = Config::new().custom(PosixCustom::new());
+    BrokenDownTime::from(zdt)
+        .to_string_with_config(&config, fmt)
+        .map_err(|e| format!("invalid format '{fmt}': {e}"))
 }
 
-/// chrono panics when displaying an invalid strftime string, so reject it first.
+/// jiff only reports a bad directive while formatting or parsing, so format a
+/// fixed instant to tell a script bug (bad `fmt`) from bad data.
 fn check_format(fmt: &str) -> Result<(), String> {
-    if StrftimeItems::new(fmt).any(|i| matches!(i, Item::Error)) {
-        return Err(format!("invalid format '{fmt}'"));
-    }
-    Ok(())
+    strftime(&Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC), fmt).map(|_s| ())
 }
 
-fn parse_with_format(text: &str, fmt: &str, zone: Zone) -> Result<i64, String> {
+/// Directives jiff can format but never parse.
+const FORMAT_ONLY: &[char] = &['c', 'q', 'r', 'X', 'x', 'Z'];
+
+/// The letter of each directive in `fmt`, past any flag, width, or colons.
+fn directive_letters(fmt: &str) -> Vec<char> {
+    fmt.replace("%%", "")
+        .split('%')
+        .skip(1)
+        .filter_map(|rest| rest.chars().find(|c| !"-_^#:.0123456789".contains(*c)))
+        .collect()
+}
+
+/// A `fmt` that can never match is a script bug, so `try_parse` raises on it too.
+fn check_parse_format(fmt: &str) -> Result<(), String> {
     check_format(fmt)?;
-    if let Ok(dt) = DateTime::parse_from_str(text, fmt) {
-        return Ok(dt.timestamp_millis());
+    match directive_letters(fmt)
+        .into_iter()
+        .find(|letter| FORMAT_ONLY.contains(letter))
+    {
+        Some(letter) => Err(format!(
+            "invalid format '{fmt}': %{letter} can format a date but cannot parse one"
+        )),
+        None => Ok(()),
     }
-    if let Ok(n) = NaiveDateTime::parse_from_str(text, fmt) {
-        return zone.resolve(n);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(text, fmt) {
-        return zone.resolve(midnight(d));
-    }
-    Err(format!("'{text}' does not match format '{fmt}'"))
 }
 
-fn parse_lenient(text: &str, zone: Zone) -> Result<i64, String> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-        return Ok(dt.timestamp_millis());
+/// jiff's `%z` takes `+0800` only; scraped dates often carry `+08:00`, so a
+/// failed parse is retried with `%:z`.
+fn parse_fields(text: &str, fmt: &str) -> Result<BrokenDownTime, jiff::Error> {
+    BrokenDownTime::parse(fmt, text).or_else(|first_error| {
+        let with_colon: Vec<String> = fmt
+            .split("%%")
+            .map(|part| part.replace("%z", "%:z"))
+            .collect();
+        BrokenDownTime::parse(with_colon.join("%%"), text).map_err(|_e| first_error)
+    })
+}
+
+/// The wall-clock time in `tm`; a date alone is midnight.
+fn civil_time(tm: &BrokenDownTime) -> Result<DateTime, jiff::Error> {
+    tm.to_datetime()
+        .or_else(|_e| Ok(tm.to_date()?.to_datetime(Time::midnight())))
+}
+
+fn parse_with_format(text: &str, fmt: &str, zone: &TimeZone) -> Result<i64, String> {
+    check_parse_format(fmt)?;
+    let no_match = |e: jiff::Error| format!("'{text}' does not match format '{fmt}': {e}");
+    let tm = parse_fields(text, fmt).map_err(no_match)?;
+    if let Ok(ts) = tm.to_timestamp() {
+        return Ok(ts.as_millisecond());
     }
-    if let Ok(dt) = DateTime::parse_from_rfc2822(text) {
-        return Ok(dt.timestamp_millis());
+    let civil = civil_time(&tm).map_err(no_match)?;
+    match tm.iana_time_zone() {
+        Some(name) => resolve(&parse_zone(name)?, civil),
+        None => resolve(zone, civil),
+    }
+}
+
+/// Zone names RFC 2822 defines, plus `UTC`. Single letters (its military zones)
+/// are left to jiff.
+const RFC2822_ZONES: &[&str] = &[
+    "UT", "UTC", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT",
+];
+
+/// The alphabetic zone ending an RFC 2822 date once `(…)` comments are dropped,
+/// upper-cased; empty for a numeric zone.
+fn rfc2822_zone_name(text: &str) -> String {
+    let mut bare = String::new();
+    let mut depth = 0_u32;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '\\' if depth > 0 => {
+                chars.next();
+            }
+            _ if depth == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    let bare = bare.trim_end();
+    let name_start = bare
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .len();
+    bare[name_start..].to_ascii_uppercase()
+}
+
+/// jiff reads an unknown zone name (`CET`) as UTC, silently wrong by its
+/// offset, so such a date is rejected.
+fn rfc2822_ms(text: &str, parsed: &ZonedDateTime) -> Result<i64, String> {
+    let zone = rfc2822_zone_name(text);
+    if zone.len() > 1 && !RFC2822_ZONES.contains(&zone.as_str()) {
+        return Err(format!(
+            "unknown time zone '{zone}' in '{text}' (use a numeric offset such as +0100)"
+        ));
+    }
+    Ok(parsed.timestamp().as_millisecond())
+}
+
+fn parse_lenient(text: &str, zone: &TimeZone) -> Result<i64, String> {
+    if let Ok(ts) = text.parse::<Timestamp>() {
+        return Ok(ts.as_millisecond());
+    }
+    if let Ok(parsed) = jiff::fmt::rfc2822::parse(text) {
+        return rfc2822_ms(text, &parsed);
     }
     if let Ok(t) = httpdate::parse_http_date(text)
         && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
     {
         return Ok(d.as_millis() as i64);
     }
-    for fmt in NAIVE_DATETIME {
-        if let Ok(n) = NaiveDateTime::parse_from_str(text, fmt) {
-            return zone.resolve(n);
-        }
-    }
-    for fmt in NAIVE_DATE {
-        if let Ok(d) = NaiveDate::parse_from_str(text, fmt) {
-            return zone.resolve(midnight(d));
+    for fmt in NAIVE_DATETIME.iter().chain(NAIVE_DATE) {
+        if let Ok(civil) = BrokenDownTime::parse(fmt, text).and_then(|tm| civil_time(&tm)) {
+            return resolve(zone, civil);
         }
     }
     Err(format!("unrecognized date '{text}'; pass a format"))
+}
+
+/// RFC 3339 with milliseconds, `Z` for a zero offset.
+fn rfc3339_millis(zdt: &ZonedDateTime) -> String {
+    let printer = DateTimePrinter::new().precision(Some(3));
+    let ts = zdt.timestamp();
+    if zdt.offset() == Offset::UTC {
+        return printer.timestamp_to_string(&ts);
+    }
+    printer.timestamp_with_offset_to_string(&ts, zdt.offset())
 }
 
 pub fn install(lua: &Lua, time: &Table) -> Result<(), RunError> {
@@ -193,10 +270,8 @@ fn format_rfc3339_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
     lua.create_function(|lua, (ms, tz): (Value, Value)| {
         let f = "lur.time.format_rfc3339";
         let zone = zone_arg(lua, tz, f, 2)?;
-        let dt = zone
-            .at(ms_arg(ms, f)?)
-            .map_err(|e| Error::runtime(format!("{f}: {e}")))?;
-        Ok(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        let zdt = at(&zone, ms_arg(ms, f)?).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
+        Ok(rfc3339_millis(&zdt))
     })
 }
 
@@ -204,10 +279,8 @@ fn format_rfc2822_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
     lua.create_function(|lua, (ms, tz): (Value, Value)| {
         let f = "lur.time.format_rfc2822";
         let zone = zone_arg(lua, tz, f, 2)?;
-        let dt = zone
-            .at(ms_arg(ms, f)?)
-            .map_err(|e| Error::runtime(format!("{f}: {e}")))?;
-        Ok(dt.to_rfc2822())
+        let zdt = at(&zone, ms_arg(ms, f)?).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
+        jiff::fmt::rfc2822::to_string(&zdt).map_err(|e| Error::runtime(format!("{f}: {e}")))
     })
 }
 
@@ -218,10 +291,8 @@ fn format_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
         let fmt = str_arg(lua, fmt, f, 2)?;
         let zone = zone_arg(lua, tz, f, 3)?;
         check_format(&fmt).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
-        let dt = zone
-            .at(ms_arg(ms, f)?)
-            .map_err(|e| Error::runtime(format!("{f}: {e}")))?;
-        Ok(dt.format(&fmt).to_string())
+        let zdt = at(&zone, ms_arg(ms, f)?).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
+        strftime(&zdt, &fmt).map_err(|e| Error::runtime(format!("{f}: {e}")))
     })
 }
 
@@ -229,8 +300,10 @@ fn parse_rfc2822_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
     lua.create_function(|lua, text: Value| {
         let f = "lur.time.parse_rfc2822";
         let text = str_arg(lua, text, f, 1)?;
-        DateTime::parse_from_rfc2822(text.trim())
-            .map(|d| d.timestamp_millis())
+        let text = text.trim();
+        jiff::fmt::rfc2822::parse(text)
+            .map_err(|e| e.to_string())
+            .and_then(|parsed| rfc2822_ms(text, &parsed))
             .map_err(|e| Error::runtime(format!("{f}: {e}")))
     })
 }
@@ -245,8 +318,8 @@ fn parse_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
         let text = text.trim();
         let zone = zone_arg(lua, tz, f, 3)?;
         let result = match fmt {
-            Value::Nil => parse_lenient(text, zone),
-            other => parse_with_format(text, &str_arg(lua, other, f, 2)?, zone),
+            Value::Nil => parse_lenient(text, &zone),
+            other => parse_with_format(text, &str_arg(lua, other, f, 2)?, &zone),
         };
         result.map_err(|e| Error::runtime(format!("{f}: {e}")))
     })
@@ -262,7 +335,7 @@ fn try_parse_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
             Value::Nil => None,
             other => {
                 let fmt = str_arg(lua, other, f, 2)?;
-                check_format(&fmt).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
+                check_parse_format(&fmt).map_err(|e| Error::runtime(format!("{f}: {e}")))?;
                 Some(fmt)
             }
         };
@@ -272,8 +345,8 @@ fn try_parse_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
         let text = str_arg(lua, text, f, 1)?;
         let text = text.trim();
         let result = match fmt {
-            None => parse_lenient(text, zone),
-            Some(fmt) => parse_with_format(text, &fmt, zone),
+            None => parse_lenient(text, &zone),
+            Some(fmt) => parse_with_format(text, &fmt, &zone),
         };
         Ok(result.ok())
     })
@@ -285,12 +358,9 @@ mod tests {
 
     #[test]
     fn offsets_parse_with_and_without_colon() {
-        assert_eq!(parse_offset("+08:00").unwrap().local_minus_utc(), 8 * 3600);
-        assert_eq!(
-            parse_offset("-0530").unwrap().local_minus_utc(),
-            -(5 * 3600 + 1800)
-        );
-        assert_eq!(parse_offset("+08").unwrap().local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_offset("+08:00").unwrap().seconds(), 8 * 3600);
+        assert_eq!(parse_offset("-0530").unwrap().seconds(), -(5 * 3600 + 1800));
+        assert_eq!(parse_offset("+08").unwrap().seconds(), 8 * 3600);
         assert!(parse_offset("+8").is_none());
         assert!(parse_offset("+08:60").is_none());
         assert!(parse_offset("Asia/Taipei").is_none());
