@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795956922404,
+  "lastUpdate": 1795958498646,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10829,6 +10829,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1856708,
             "range": "± 64979",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "574dedb99384061699b26095891c2a0c01eb43e9",
+          "message": "fix(storage): bind Postgres parameters by type and check commits (#267)\n\nCache prepared statements per SQL text and parameter types, so that each\ncall sends its values under their own types.\n\n`lur.db.tx` now raises, instead of returning, when a failed statement left\nthe transaction aborted or the callback ended it afterwards.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T21:18:02+08:00",
+          "tree_id": "ba4abbb6bc2d396ad1b1748b5d053acd37b1e83b",
+          "url": "https://github.com/henry40408/lur/commit/574dedb99384061699b26095891c2a0c01eb43e9"
+        },
+        "date": 1795958497916,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 282925,
+            "range": "± 6645",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4093,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 147757,
+            "range": "± 817",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15692111,
+            "range": "± 413068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2549229,
+            "range": "± 39803",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1403498,
+            "range": "± 31644",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1596958,
+            "range": "± 10384",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2125321,
+            "range": "± 52357",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1103164,
+            "range": "± 16897",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1206632,
+            "range": "± 21523",
             "unit": "ns/iter"
           }
         ]
