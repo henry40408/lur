@@ -1018,8 +1018,11 @@ fn range_check<T: PartialOrd + std::fmt::Display>(
     Ok(())
 }
 
-fn install_constructors(lua: &Lua, v: &Table) -> Result<(), RunError> {
-    v.set("str", lua.create_function(str_schema)?)?;
+/// `find` is `string.find` as installed: a run may shadow the global `string`.
+fn install_constructors(lua: &Lua, v: &Table, find: Function) -> Result<(), RunError> {
+    let str_constructor =
+        lua.create_function(move |lua, opts: Value| str_schema(lua, &find, opts))?;
+    v.set("str", str_constructor)?;
     v.set("int", lua.create_function(int_schema)?)?;
     v.set("number", lua.create_function(number_schema)?)?;
     v.set("bool", lua.create_function(bool_schema)?)?;
@@ -1030,7 +1033,7 @@ fn install_constructors(lua: &Lua, v: &Table) -> Result<(), RunError> {
         .map_err(RunError::from)
 }
 
-fn str_schema(lua: &Lua, opts: Value) -> mlua::Result<mlua::AnyUserData> {
+fn str_schema(lua: &Lua, find: &Function, opts: Value) -> mlua::Result<mlua::AnyUserData> {
     const F: &str = "lur.validate.str";
     let t = opts_of(opts, F, 1, &["pattern", "min_len", "max_len", "default"])?;
     let min_len = opt_count(t.as_ref(), F, "min_len")?;
@@ -1038,7 +1041,7 @@ fn str_schema(lua: &Lua, opts: Value) -> mlua::Result<mlua::AnyUserData> {
     range_check(F, ("min_len", min_len), ("max_len", max_len))?;
     let pattern = opt_string(t.as_ref(), F, "pattern")?;
     if let Some(p) = &pattern {
-        check_lua_pattern(lua, p, F)?;
+        check_lua_pattern(lua, find, p, F)?;
     }
     let default = opt_string(t.as_ref(), F, "default")?;
     schema(
@@ -1054,8 +1057,12 @@ fn str_schema(lua: &Lua, opts: Value) -> mlua::Result<mlua::AnyUserData> {
 }
 
 /// Reject malformed patterns up front, with string.find's own message.
-fn check_lua_pattern(lua: &Lua, pattern: &mlua::LuaString, fname: &str) -> mlua::Result<()> {
-    let find: Function = lua.globals().get::<Table>("string")?.get("find")?;
+fn check_lua_pattern(
+    lua: &Lua,
+    find: &Function,
+    pattern: &mlua::LuaString,
+    fname: &str,
+) -> mlua::Result<()> {
     let Err(e) = find.call::<Value>((lua.create_string("")?, pattern.clone())) else {
         return Ok(());
     };
@@ -1284,13 +1291,12 @@ pub(crate) fn list_field_names(schema: &Value) -> Option<Vec<String>> {
 
 /// `factory` is the VM's [`raise::factory`].
 pub fn install(lua: &Lua, lur: &Table, factory: &Function) -> Result<(), RunError> {
-    let validate = lua.create_table()?;
-    install_constructors(lua, &validate)?;
-
     let find: Function = lua
         .globals()
         .get::<Table>("string")
         .and_then(|s| s.get("find"))?;
+    let validate = lua.create_table()?;
+    install_constructors(lua, &validate, find.clone())?;
     let meta = raise::error_meta(lua)?;
 
     // `try`: (true, value) | (false, err). `parse` re-raises the same err.

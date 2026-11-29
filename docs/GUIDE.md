@@ -1016,6 +1016,10 @@ Only under `lur serve`; handlers are registered once at load time. On `SIGTERM` 
 `SIGINT`, in-flight requests and cron runs drain within `--shutdown-grace`. The examples
 below are loaded together as one app and driven with requests by the test suite.
 
+Every request and cron run starts from the globals the app left at load, so a global
+written during one run is gone in the next. A table or local created at load is not copied:
+keep request data out of it, and share state through `lur.state` or `lur.kv`.
+
 #### Routing: `lur.serve.http(method, path, handler)`
 
 `method` is `"GET"`…/`"ANY"`.

@@ -169,8 +169,8 @@ pub(crate) fn build_lua(
 ) -> Result<(Lua, Deadline), RunError> {
     let lua = Lua::new();
     // These survive `sandbox(true)`: `require` reads files bypassing lur.fs;
-    // `getfenv`/`setfenv`/`loadstring` reach the writable global env, bypassing
-    // the per-call environment that isolates server requests.
+    // `getfenv`/`setfenv`/`loadstring` reach the writable global env itself,
+    // which could be used to get around the per-call isolation of server mode.
     for name in ["require", "getfenv", "setfenv", "loadstring"] {
         lua.globals().set(name, mlua::Value::Nil)?;
     }

@@ -4,6 +4,9 @@
 //!
 //! ## Design notes
 //!
+//! - **Globals** are restored to what `app.lua` left at load before every run; tables
+//!   and upvalues created at load are not copied. Rationale in ARCHITECTURE.md,
+//!   "Per-call isolation".
 //! - **Responses**: no `Content-Type` inference ("explicit over magic"); an invalid header
 //!   fails the whole response (500) instead of being dropped.
 //! - **Optional route params (`:name?`)** are trailing-only, so one request maps to exactly
@@ -36,7 +39,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Value};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
@@ -72,8 +75,44 @@ struct Vm {
     deadline: Deadline,
     handlers: Vec<Function>,
     cron_handlers: Vec<Function>,
+    /// Restored by `checkout` before every run.
+    globals: LoadedGlobals,
     /// Shared with `lur.serve.abort`; reset by `call_handler` on every run.
     abort: AbortSlot,
+}
+
+/// Builds the function that writes a snapshot back into the globals table. It
+/// runs in the VM because the Rust API pays a protected call per entry, and it
+/// names no global, so nothing a script defines can change what it does.
+const REFILL_GLOBALS: &str = "
+local globals, loaded = ...
+return function()
+  for name, value in loaded do
+    globals[name] = value
+  end
+end";
+
+/// The globals `app.lua` left behind, which every run starts from.
+struct LoadedGlobals {
+    /// The environment all script functions share, so a run can write to it
+    /// from any of them.
+    table: Table,
+    refill: Function,
+}
+
+impl LoadedGlobals {
+    fn capture(lua: &Lua) -> mlua::Result<Self> {
+        let table = lua.globals();
+        let loaded = lua.create_table()?;
+        table.for_each(|name: Value, value: Value| loaded.raw_set(name, value))?;
+        let refill = lua.load(REFILL_GLOBALS).call((&table, loaded))?;
+        Ok(Self { table, refill })
+    }
+
+    fn restore(&self) -> mlua::Result<()> {
+        self.table.clear()?;
+        self.refill.call(())
+    }
 }
 
 /// Fixed-size VM pool; the semaphore caps in-flight handlers at the pool size.
@@ -91,7 +130,8 @@ struct CheckedOut<'a> {
 }
 
 impl Pool {
-    async fn checkout(&self) -> CheckedOut<'_> {
+    /// Borrow a VM with its globals as `app.lua` left them.
+    async fn checkout(&self) -> mlua::Result<CheckedOut<'_>> {
         let permit = self
             .permits
             .acquire()
@@ -103,11 +143,15 @@ impl Pool {
             .expect("pool mutex poisoned")
             .pop()
             .expect("a permit guarantees an available VM");
-        CheckedOut {
+        // Guard first, so a failed restore still returns the VM.
+        let checked = CheckedOut {
             pool: self,
             vm: Some(vm),
             _permit: permit,
-        }
+        };
+        let vm = checked.vm();
+        retry_after_reclaim(&vm.lua, || vm.globals.restore())?;
+        Ok(checked)
     }
 }
 
@@ -453,11 +497,11 @@ impl Server {
             });
         };
 
-        // Exclusive checkout is what makes the per-call environment swap safe.
-        let checked = self.pool.checkout().await;
+        let checked = self.pool.checkout().await.map_err(RunError::Script)?;
         let vm = checked.vm();
         let handler = &vm.handlers[id];
-        let req_table = build_req(&vm.lua, req, &params).map_err(RunError::Script)?;
+        let req_table = retry_after_reclaim(&vm.lua, || build_req(&vm.lua, req, &params))
+            .map_err(RunError::Script)?;
 
         match call_handler(
             vm,
@@ -479,7 +523,13 @@ impl Server {
 
     /// Errors and timeouts are logged, never propagated.
     async fn run_cron(&self, job: &CronJob) {
-        let checked = self.pool.checkout().await;
+        let checked = match self.pool.checkout().await {
+            Ok(checked) => checked,
+            Err(e) => {
+                error!("cron[{}]: {e}", job.name);
+                return;
+            }
+        };
         let vm = checked.vm();
         let handler = &vm.cron_handlers[job.id];
         let timeout = job.timeout.or(self.per_event_timeout);
@@ -633,12 +683,15 @@ async fn warm_up_vm(
         })
         .collect();
 
+    let globals = LoadedGlobals::capture(&lua).map_err(RunError::Script)?;
+
     Ok(Warmed {
         vm: Vm {
             lua,
             deadline,
             handlers,
             cron_handlers,
+            globals,
             abort: registry.abort_slot(),
         },
         registered: Registrations { routes, crons },
@@ -676,9 +729,8 @@ struct Run {
     in_request: bool,
 }
 
-/// Run `handler` in a fresh environment under the two-layer timeout:
-/// the deadline interrupt stops CPU-bound code, `tokio::time::timeout` drops
-/// code parked on async I/O.
+/// Run `handler` under the two-layer timeout: the deadline interrupt stops
+/// CPU-bound code, `tokio::time::timeout` drops code parked on async I/O.
 async fn call_handler(
     vm: &Vm,
     handler: &Function,
@@ -689,7 +741,7 @@ async fn call_handler(
         timeout,
         in_request,
     } = run;
-    arm_vm(vm, handler, in_request)?;
+    arm_vm(vm, in_request);
 
     let at = timeout.map(|d| Instant::now() + d);
     *vm.deadline.lock().expect("deadline mutex poisoned") = at;
@@ -714,9 +766,8 @@ async fn call_handler(
     result
 }
 
-/// Reset what a previous run left on the pooled VM and give `handler` a fresh
-/// environment.
-fn arm_vm(vm: &Vm, handler: &Function, in_request: bool) -> Result<(), CallError> {
+/// Reset the host-side state a previous run left on the pooled VM.
+fn arm_vm(vm: &Vm, in_request: bool) {
     {
         // Drop any abort left by a previous run (e.g. one `pcall` caught).
         let mut abort = vm.abort.lock().expect("abort slot poisoned");
@@ -725,10 +776,6 @@ fn arm_vm(vm: &Vm, handler: &Function, in_request: bool) -> Result<(), CallError
     }
     // ...and any error table a previous run left for `lur.async` to recover.
     raise::reset(&vm.lua);
-    handler
-        .set_environment(fresh_env(&vm.lua).map_err(CallError::Lua)?)
-        .map_err(CallError::Lua)?;
-    Ok(())
 }
 
 /// `outcome` of `with_timeout`: `Err(())` is the async timeout; a script error
@@ -752,6 +799,20 @@ fn classify_outcome(
                 Err(CallError::Lua(e))
             }
         }
+    }
+}
+
+/// Run `step`, and once more after a full collection if it ran out of memory.
+/// Luau does not collect when an allocation fails, so garbage an earlier run
+/// left under the memory cap would otherwise fail every later one. `step` must
+/// be safe to repeat.
+fn retry_after_reclaim<T>(lua: &Lua, step: impl Fn() -> mlua::Result<T>) -> mlua::Result<T> {
+    match step() {
+        Err(e) if crate::runtime::is_memory_error(&e) => {
+            crate::runtime::reclaim(lua);
+            step()
+        }
+        outcome => outcome,
     }
 }
 
@@ -847,16 +908,6 @@ fn oversize_response() -> Response {
         headers: Vec::new(),
         body: b"Payload Too Large".to_vec(),
     }
-}
-
-/// Per-call environment: writes land here and are discarded; reads fall
-/// through to the readonly globals. Prevents cross-request global bleed.
-fn fresh_env(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
-    let env = lua.create_table()?;
-    let meta = lua.create_table()?;
-    meta.set("__index", lua.globals())?;
-    env.set_metatable(Some(meta))?;
-    Ok(env)
 }
 
 impl Router {
@@ -1520,15 +1571,10 @@ fn valid_body_fn(
     let ctx = serve_ctx(lua, F)?;
     let factory = ctx.factory.clone();
     let try_fn = ctx.try_fn.clone();
-    let decode: Function = lua
-        .globals()
-        .get::<mlua::Table>("lur")?
-        .get::<mlua::Table>("json")?
-        .get("decode")?;
     let body = BodyReq {
         state: Arc::clone(state),
         headers: headers.clone(),
-        decode,
+        decode: ctx.decode_fn.clone(),
     };
 
     let inner = lua.create_async_function(move |lua, (schema, opts): (Value, Value)| {

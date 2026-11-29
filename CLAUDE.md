@@ -34,8 +34,8 @@ Violating these compiles but breaks the sandbox or the pool.
   `env` take `Arc<Policy>`; `serve`'s `Registry` is `None` in one-shot.
 - **Two-layer timeout**: deadline interrupt (CPU-bound) + `tokio::time::timeout` (async I/O),
   in `Runtime::guarded` and `call_handler`.
-- **Pool isolation** (`src/serve.rs`): each request/cron run executes in a `fresh_env` whose
-  writes are discarded. Never add shared mutable global state on a pooled VM.
+- **Pool isolation** (`src/serve.rs`): `checkout()` restores the globals `app.lua` left at
+  load before each request/cron run. Never add shared mutable global state on a pooled VM.
 - **Security**: `lur.fs` canonicalizes before the allowlist check; `lur.http` checks every
   redirect hop and blocks private IPs unless `--allow-private`; `lur.env` returns `nil` for
   denied and unset alike. Default profile is `strict`.
