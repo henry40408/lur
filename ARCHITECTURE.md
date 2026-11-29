@@ -349,6 +349,20 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   filesystem effect are refused, the `fts3_tokenizer` function is removed, and defensive mode
   is on. A connection that cannot be restricted is never used. Open any new connection to that
   database with the same pool options. The module docs give the reasons and limits.
+- **Invariant: only `lur` begins and ends transactions.** The authorizer refuses transaction
+  statements, and savepoints outside a `lur` transaction (but for the one `FTS3`'s
+  `optimize` function opens while it runs). `lur` runs its own through
+  `Session::run_control` (`storage/sqlite/session.rs`) and `sqlx::raw_sql`, which is never
+  cached: the authorizer is asked only when a statement is compiled, so a cached statement
+  runs unchecked. For the same reason `db.tx` keeps script SQL that may hold a savepoint
+  statement out of the cache (`transaction::may_be_cached`).
+- **Invariant: a changed connection is not reused.** The pool's `after_release`
+  (`lockdown::is_reusable`) closes a connection that is mid-transaction, or on which script
+  SQL used a settings pragma or created something in `temp`.
+- **Rolled-back transactions.** Some errors make SQLite roll back by itself, and statements
+  after that would commit one by one. After a failed statement, and before the next one when
+  the script cancelled a call (`lur.async.race`/`all`), `SqliteTransaction` asks whether the
+  transaction is still open; if not, it refuses all further work.
 
 ### Postgres (`storage/postgres.rs`)
 
@@ -359,6 +373,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - **Invariant: script SQL goes through `script_query`**, which puts the parameter types into
   the statement cache key. `sqlx` keys that cache by SQL text alone, so a plain
   `sqlx::query` would send a later call's bytes under the first call's types.
+- **Invariant: only `lur` begins and ends transactions.** `script_query` refuses SQL whose
+  first words would (`storage/postgres/statement.rs`); the extended protocol carries one
+  statement per call, so no later one can follow.
 - **Aborted transactions:** Postgres answers `COMMIT` of an aborted transaction with a silent
   rollback. After a failed statement, `db.tx` runs a probe first and raises if the server
   refuses it; a transaction recovered through a savepoint commits.
@@ -373,19 +390,24 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 
 ### Cancellation-safe transactions
 
-`db.tx`/`kv.update` open a `sqlx::Transaction` via `Pool::begin_with` (`BEGIN IMMEDIATE` on
-SQLite, `BEGIN ISOLATION LEVEL SERIALIZABLE` on Postgres). If the wall-clock timeout drops the
-future mid-body, dropping the `Transaction` queues a ROLLBACK on the connection before it
-returns to the pool, so it is never reused mid-transaction (on Postgres it would sit
-idle-in-transaction holding locks). Explicit commit/rollback consumes the transaction.
+`db.tx`/`kv.update` pin a connection and run `BEGIN IMMEDIATE` on SQLite (`PinnedTransaction`,
+`storage/sqlite/transaction.rs`) or `BEGIN ISOLATION LEVEL SERIALIZABLE` on Postgres
+(`sqlx::Transaction` via `Pool::begin_with`). If the wall-clock timeout drops the future
+mid-body, the connection is never reused mid-transaction (on Postgres it would sit
+idle-in-transaction holding locks): the SQLite pool closes it, which rolls back, and dropping
+the Postgres `Transaction` queues a ROLLBACK. Explicit commit/rollback consumes the
+transaction.
 
 **Rationale.**
 
-- **Cleanup relies on sqlx's rollback-on-drop**, via `Pool::begin_with` so the `BEGIN`
-  statement stays ours. Rejected: the earlier hand-rolled guard (`PinnedTx` + detached
-  ROLLBACK task), replaced once sqlx 0.9 gained `begin_with`; the cancel tests
-  (single-connection pool) pass on both backends. Also rejected: Postgres server-side
-  timeouts (Postgres-only, and would kill legitimately slow transforms).
+- **SQLite does not use `sqlx::Transaction`**: `sqlx` runs its `BEGIN`/`COMMIT`/`ROLLBACK`
+  inside its worker, where the authorizer cannot tell them from a script's, and the rollback
+  it queues on drop runs where `lur` cannot mark it as its own. `lur` runs its own through
+  `Session::run_control`, and discarding the connection needs no rollback statement.
+- **Postgres relies on sqlx's rollback-on-drop**, via `Pool::begin_with` so the `BEGIN`
+  statement stays ours. Rejected: Postgres server-side timeouts (Postgres-only, and would kill
+  legitimately slow transforms). The cancel tests (single-connection pool) cover both
+  backends.
 - `db.tx` closures hold `Weak` refs so cancellation drops the transaction immediately instead
   of waiting for Luau GC.
 

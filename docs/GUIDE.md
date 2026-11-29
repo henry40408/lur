@@ -691,6 +691,10 @@ types are native to the backend.
 | `tx(fn)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
 - Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
+- Use `tx` for transactions: `BEGIN`, `COMMIT` and `ROLLBACK` are refused. `SAVEPOINT`
+  works inside it.
+- On SQLite, temporary tables and `PRAGMA` settings held by the connection last for one call,
+  or until the end of the `tx` that made them.
 
 ```lua
 lur.db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
@@ -704,6 +708,15 @@ lur.db.tx(function(tx)
   tx.exec("INSERT INTO t (name) VALUES (?)", "bob")
 end)
 assert(#lur.db.query("SELECT id FROM t") == 2)
+
+-- A savepoint undoes part of a transaction.
+lur.db.tx(function(tx)
+  tx.exec("SAVEPOINT before_carol")
+  tx.exec("INSERT INTO t (name) VALUES (?)", "carol")
+  tx.exec("ROLLBACK TO SAVEPOINT before_carol")
+end)
+assert(#lur.db.query("SELECT id FROM t") == 2)
+assert(not pcall(lur.db.exec, "BEGIN"))
 ```
 
 ### lur.kv

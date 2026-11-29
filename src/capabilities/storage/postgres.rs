@@ -12,6 +12,9 @@
 //! - **Prepared statements are cached per SQL text and parameter types** (see
 //!   `script_query`). Unnamed statements would also be safe, at one more round trip
 //!   per script query.
+//! - **Transaction statements are refused by their first words** (see `statement`), so only
+//!   `lur` begins and ends a transaction. sqlx does not expose the server's transaction
+//!   status, and a check made after a `COMMIT` ran could not undo it.
 //! - **A nil is sent as `text`**, so a non-text column needs a cast. Leaving the type
 //!   unspecified for the server to infer fails where the SQL gives it nothing to
 //!   infer from.
@@ -21,6 +24,8 @@
 //! - **Postgres `db.tx`/`kv.update` use `SERIALIZABLE`** because the database may be shared
 //!   with non-lur writers; an advisory lock only serializes cooperating writers. Hence they're
 //!   fallible and never auto-retried (the body may have side effects).
+
+mod statement;
 
 use std::str::FromStr;
 
@@ -33,7 +38,6 @@ use crate::capabilities::null;
 
 const SERIALIZATION_FAILURE: &str = "40001";
 const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
-const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 
 /// Matched by code: the message is localized, the code isn't.
 fn has_sqlstate(e: &sqlx::Error, sqlstate: &str) -> bool {
@@ -132,6 +136,11 @@ impl Param {
 /// as the first one. The trailing comment makes the types part of the cache key,
 /// and keeps script SQL from matching `lur`'s own statements.
 fn script_query(sql: &str, params: &[Value]) -> mlua::Result<PgQuery> {
+    if statement::controls_transaction(sql) {
+        return Err(Error::runtime(
+            "lur.db: transaction statements are not allowed; use lur.db.tx",
+        ));
+    }
     let params = params
         .iter()
         .map(Param::from_lua)
@@ -618,13 +627,22 @@ impl PgTransaction {
             Err(e) => {
                 let message = pg_error_message(ctx, &e);
                 // With nothing succeeding since, this error follows from the first.
-                if slot.as_ref().is_none_or(|f| f.followed_by_success) {
+                let Some(first) = slot.as_ref().filter(|f| !f.followed_by_success) else {
                     *slot = Some(Failure {
                         message: message.clone(),
                         followed_by_success: false,
                     });
-                }
-                Err(Error::runtime(message))
+                    return Err(Error::runtime(message));
+                };
+                // Postgres then says only that the transaction is aborted. Adding why keeps
+                // `SQLSTATE 40001` where a retry loop looks for it.
+                Err(Error::runtime(
+                    if has_sqlstate(&e, IN_FAILED_SQL_TRANSACTION) {
+                        format!("{message} ({})", first.message)
+                    } else {
+                        message
+                    },
+                ))
             }
         }
     }
@@ -697,20 +715,17 @@ impl PgTransaction {
 }
 
 /// Postgres answers `COMMIT` of an aborted transaction by rolling back without
-/// an error, so ask first. `SAVEPOINT` is refused if the transaction is aborted,
-/// and also if there is none left because the script ended it.
+/// an error, so ask first: `SAVEPOINT` is refused if the transaction is aborted.
 async fn ensure_committable(conn: &mut sqlx::PgConnection, cause: &str) -> mlua::Result<()> {
     let Err(e) = sqlx::query("SAVEPOINT lur_probe").execute(conn).await else {
         return Ok(());
     };
-    let reason = if has_sqlstate(&e, IN_FAILED_SQL_TRANSACTION) {
-        "transaction was aborted by an earlier error and rolled back"
-    } else if has_sqlstate(&e, NO_ACTIVE_SQL_TRANSACTION) {
-        "the callback ended the transaction itself, so which of its writes were kept is unknown"
-    } else {
+    if !has_sqlstate(&e, IN_FAILED_SQL_TRANSACTION) {
         return Err(map_pg_error("lur.db.tx: commit", &e));
-    };
-    Err(Error::runtime(format!("lur.db.tx: {reason} ({cause})")))
+    }
+    Err(Error::runtime(format!(
+        "lur.db.tx: transaction was aborted by an earlier error and rolled back ({cause})"
+    )))
 }
 
 /// True when no live row exists for `key`.

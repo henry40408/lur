@@ -412,6 +412,7 @@ assert(#lur.db.query('SELECT id FROM boxes WHERE lo >= 0') == 1, 'rtree')
 for _, sql in ipairs({
   'ALTER TABLE docs RENAME TO notes',
   'ALTER TABLE log RENAME COLUMN msg TO message',
+  'SELECT optimize(old_docs) FROM old_docs',
   'DROP TABLE notes',
   'DROP TABLE old_docs',
   'DROP TABLE boxes',
@@ -441,6 +442,103 @@ assert(lur.db.query('PRAGMA user_version')[1].user_version == 7, 'user_version')
 assert(lur.kv.incr('n') == 1, 'kv.incr')
 lur.kv.update('s', function() return 'x' end)
 assert(lur.kv.get('s') == 'x', 'kv.update')
+"#,
+    );
+}
+
+#[test]
+fn transaction_statements_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    run_in(
+        dir.path(),
+        r"
+lur.db.exec('CREATE TABLE t (x INTEGER)')
+local statements = {
+  'BEGIN', 'BEGIN IMMEDIATE', 'begin /* c */ transaction', 'COMMIT', 'END', 'ROLLBACK',
+  'SAVEPOINT s', 'RELEASE s', 'ROLLBACK TO s', 'SELECT 1; COMMIT',
+}
+-- `lur`'s own transactions must not make a script's statements permitted.
+for _ = 1, 3 do
+  lur.db.tx(function() end)
+  lur.kv.update('k', function() return 'v' end)
+  for _, sql in ipairs(statements) do
+    refused(lur.db.exec, sql)
+    refused(lur.db.query, sql)
+  end
+end
+lur.db.tx(function(tx)
+  tx.exec('INSERT INTO t VALUES (1)')
+  for _, sql in ipairs({ 'BEGIN', 'COMMIT', 'END', 'ROLLBACK' }) do
+    refused(tx.exec, sql)
+    refused(tx.query, sql)
+  end
+  refused(tx.exec, 'INSERT INTO t VALUES (2); COMMIT')
+end)
+assert(#lur.db.query('SELECT x FROM t') == 2, 'the transaction stayed open')
+lur.db.exec('INSERT INTO t VALUES (3)')
+assert(#lur.db.query('SELECT x FROM t') == 3)
+",
+    );
+}
+
+#[test]
+fn savepoints_work_inside_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    run_in(
+        dir.path(),
+        r"
+lur.db.exec('CREATE TABLE t (x INTEGER)')
+lur.db.tx(function(tx)
+  tx.exec('SAVEPOINT s')
+  tx.exec('INSERT INTO t VALUES (1)')
+  tx.exec('ROLLBACK TO SAVEPOINT s')
+  tx.exec('RELEASE s')
+  tx.exec('SAVEPOINT s')
+  tx.exec('INSERT INTO t VALUES (2)')
+  tx.exec('RELEASE SAVEPOINT s')
+end)
+local rows = lur.db.query('SELECT x FROM t')
+assert(#rows == 1 and rows[1].x == 2)
+",
+    );
+}
+
+#[test]
+fn the_fts_savepoint_name_gives_scripts_no_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    run_in(
+        dir.path(),
+        r#"
+for _, sql in ipairs({
+  'SAVEPOINT fts3', 'SAVEPOINT "fts3"', 'RELEASE fts3', 'ROLLBACK TO fts3',
+  'SELECT 1; SAVEPOINT fts3',
+}) do
+  refused(lur.db.exec, sql)
+  refused(lur.db.query, sql)
+end
+"#,
+    );
+}
+
+#[test]
+fn fts_optimize_keeps_working() {
+    let dir = tempfile::tempdir().unwrap();
+    run_in(
+        dir.path(),
+        r#"
+for _, module in ipairs({ 'fts3', 'fts4' }) do
+  local name = 'docs_' .. module
+  lur.db.exec('CREATE VIRTUAL TABLE ' .. name .. ' USING ' .. module .. '(body)')
+  local optimize = 'SELECT optimize(' .. name .. ') AS done FROM ' .. name .. ' LIMIT 1'
+  local function add_and_optimize(run, query)
+    run('INSERT INTO ' .. name .. " VALUES ('hello')")
+    run('INSERT INTO ' .. name .. " VALUES ('world')")
+    assert(query(optimize)[1].done, module)
+  end
+  add_and_optimize(lur.db.exec, lur.db.query)
+  lur.db.tx(function(tx) add_and_optimize(tx.exec, tx.query) end)
+  assert(#lur.db.query('SELECT body FROM ' .. name) == 4, module)
+end
 "#,
     );
 }

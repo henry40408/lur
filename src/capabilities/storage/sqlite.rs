@@ -1,25 +1,31 @@
 //! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry. What
-//! script SQL is refused lives in `lockdown`.
+//! script SQL is refused lives in `lockdown`, the transactions `lur` runs in `transaction`.
 //!
 //! ## Design notes
 //!
 //! - **SQLite retry** wraps only lock acquisition and single statements; re-running a
 //!   transaction body was rejected (duplicated side effects).
+//! - **A rolled-back transaction is detected, not prevented**: conflict clauses, `RAISE` and a
+//!   full disk end it from inside SQLite. `db.tx` asks only after a failed or cancelled
+//!   statement, to spare the success path a round trip to the connection's worker thread.
 
 mod lockdown;
+mod session;
+mod transaction;
 
 use std::future::Future;
 use std::path::Path;
 
 use mlua::{Error, Function, Lua, Table, Value};
 use sqlx::sqlite::{
-    SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
-    SqliteRow,
+    SqliteArguments, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool,
+    SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{Column, Row, Sqlite, TypeInfo, ValueRef};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
 use crate::capabilities::null;
+use transaction::PinnedTransaction;
 
 /// A dynamically-bound `SQLite` query.
 pub(crate) type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments>;
@@ -126,9 +132,12 @@ pub(crate) async fn open_pool(path: &Path) -> sqlx::Result<SqlitePool> {
     Ok(pool)
 }
 
-/// Pool options that restrict every connection, including those opened later.
+/// Pool options that restrict every connection, including those opened later, and drop
+/// one that a call has left changed.
 fn restricted_pool_options() -> SqlitePoolOptions {
-    SqlitePoolOptions::new().after_connect(|conn, _| Box::pin(lockdown::apply(conn)))
+    SqlitePoolOptions::new()
+        .after_connect(|conn, _| Box::pin(lockdown::apply(conn)))
+        .after_release(|conn, _| Box::pin(lockdown::is_reusable(conn)))
 }
 
 /// Create `lur_kv`, adding `expires_at` to tables that predate TTLs.
@@ -290,11 +299,11 @@ impl SqliteBackend {
 
     /// `BEGIN IMMEDIATE` on a pinned connection, retrying on busy.
     pub(crate) async fn begin(&self) -> mlua::Result<SqliteTransaction> {
-        let tx = retry_busy(|| self.pool.begin_with("BEGIN IMMEDIATE"))
+        let tx = retry_busy(|| PinnedTransaction::begin(&self.pool))
             .await
             .map_err(|e| Error::runtime(format!("lur.db.tx: begin: {e}")))?;
         Ok(SqliteTransaction {
-            tx: tokio::sync::Mutex::new(Some(tx)),
+            slot: tokio::sync::Mutex::new(Slot::Open { tx, unseen: false }),
         })
     }
 
@@ -565,30 +574,40 @@ impl SqliteBackend {
         func: Function,
         ttl_ms: Option<i64>,
     ) -> mlua::Result<Value> {
-        let mut tx = retry_busy(|| self.pool.begin_with("BEGIN IMMEDIATE"))
+        let mut tx = retry_busy(|| PinnedTransaction::begin(&self.pool))
             .await
             .map_err(|e| Error::runtime(format!("lur.kv.update: begin: {e}")))?;
 
-        // An error return or a cancellation anywhere in here drops `tx`, which
-        // queues a rollback before the connection is used again.
-        async {
+        // A cancellation anywhere from here on drops `tx`; the pool then discards the
+        // connection, which rolls back.
+        let outcome: mlua::Result<Value> = async {
             let (cur, cur_expiry) = read_live_value(&mut tx, lua, &key).await?;
             let new = func.call_async::<Value>(cur).await?;
             let expires_at = expiry_at(now_ms(), ttl_ms).or(cur_expiry);
             write_updated(&mut tx, &key, &new, expires_at).await?;
-            tx.commit()
-                .await
-                .map_err(|e| Error::runtime(format!("lur.kv.update: commit: {e}")))?;
             Ok(new)
         }
-        .await
+        .await;
+        match outcome {
+            Ok(new) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| Error::runtime(format!("lur.kv.update: commit: {e}")))?;
+                Ok(new)
+            }
+            Err(e) => {
+                // If this fails, the pool discards the connection instead.
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 }
 
 /// The live value of `key` and its expiry. An expired row reads as absent; a
 /// live one keeps its expiry unless `ttl_ms` replaces it.
 async fn read_live_value(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     lua: &Lua,
     key: &str,
 ) -> mlua::Result<(Value, Option<i64>)> {
@@ -616,7 +635,7 @@ async fn read_live_value(
 
 /// Store `new` (a string, or nil to delete) for `key` with `expires_at`.
 async fn write_updated(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     key: &str,
     new: &Value,
     expires_at: Option<i64>,
@@ -649,9 +668,92 @@ async fn write_updated(
 }
 
 /// Write transaction held across Lua calls; calls after commit/rollback error.
-/// Dropping it (e.g. on cancellation) rolls back via sqlx.
+/// Dropping it (e.g. on cancellation) rolls back.
 pub(crate) struct SqliteTransaction {
-    tx: tokio::sync::Mutex<Option<sqlx::Transaction<'static, Sqlite>>>,
+    slot: tokio::sync::Mutex<Slot>,
+}
+
+/// How far a `SqliteTransaction` has come.
+enum Slot {
+    Open {
+        tx: PinnedTransaction,
+        /// Set while a statement runs. A later call that finds it set knows the script
+        /// cancelled that one, so how it ended was never seen.
+        unseen: bool,
+    },
+    /// `SQLite` rolled back by itself, after what is described here.
+    RolledBack(String),
+    Finished,
+}
+
+impl Slot {
+    /// The connection for the next statement, while the transaction is still open.
+    async fn start_statement(&mut self) -> mlua::Result<&mut SqliteConnection> {
+        self.check_unseen().await;
+        match self {
+            Slot::Open { tx, unseen } => {
+                *unseen = true;
+                Ok(tx)
+            }
+            Slot::RolledBack(cause) => Err(rolled_back(cause)),
+            Slot::Finished => Err(Error::runtime("lur.db.tx: transaction already finished")),
+        }
+    }
+
+    /// Note how a statement ended, voicing its error.
+    async fn end_statement<T>(
+        &mut self,
+        context: &str,
+        outcome: sqlx::Result<T>,
+    ) -> mlua::Result<T> {
+        match outcome {
+            Ok(value) => {
+                if let Slot::Open { unseen, .. } = self {
+                    *unseen = false;
+                }
+                Ok(value)
+            }
+            Err(e) => {
+                let message = format!("{context}: {e}");
+                self.confirm_open(&message).await;
+                Err(Error::runtime(message))
+            }
+        }
+    }
+
+    async fn check_unseen(&mut self) {
+        if matches!(self, Slot::Open { unseen: true, .. }) {
+            self.confirm_open("a call the script cancelled").await;
+        }
+    }
+
+    /// Give the transaction up if `SQLite` has rolled it back. What ran after that would
+    /// commit on its own, so nothing more may run.
+    async fn confirm_open(&mut self, cause: &str) {
+        let Slot::Open { tx, unseen } = self else {
+            return;
+        };
+        if tx.is_open().await.unwrap_or(false) {
+            *unseen = false;
+            return;
+        }
+        let ended = std::mem::replace(self, Slot::RolledBack(cause.to_owned()));
+        if let Slot::Open { tx, .. } = ended {
+            tx.leave();
+        }
+    }
+}
+
+fn rolled_back(cause: &str) -> Error {
+    Error::runtime(format!(
+        "lur.db.tx: SQLite rolled the transaction back after an earlier error ({cause})"
+    ))
+}
+
+/// A script's statement inside a transaction.
+fn tx_query<'q>(sql: &'q str, params: &[Value]) -> mlua::Result<Query<'q>> {
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    Ok(bind_all(query, params)?.persistent(transaction::may_be_cached(sql)))
 }
 
 impl SqliteTransaction {
@@ -661,14 +763,11 @@ impl SqliteTransaction {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<super::ExecResult> {
-        let mut guard = self.tx.lock().await;
-        let tx = guard
-            .as_mut()
-            .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let res = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| Error::runtime(format!("lur.db.tx exec: {e}")))?;
+        let mut slot = self.slot.lock().await;
+        let query = tx_query(&sql, &params)?;
+        let conn = slot.start_statement().await?;
+        let outcome = query.execute(conn).await;
+        let res = slot.end_statement("lur.db.tx exec", outcome).await?;
         Ok(super::ExecResult {
             rows_affected: res.rows_affected(),
             last_insert_id: res.last_insert_rowid(),
@@ -681,14 +780,11 @@ impl SqliteTransaction {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<Table> {
-        let mut guard = self.tx.lock().await;
-        let tx = guard
-            .as_mut()
-            .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| Error::runtime(format!("lur.db.tx query: {e}")))?;
+        let mut slot = self.slot.lock().await;
+        let query = tx_query(&sql, &params)?;
+        let conn = slot.start_statement().await?;
+        let outcome = query.fetch_all(conn).await;
+        let rows = slot.end_statement("lur.db.tx query", outcome).await?;
         let out = lua.create_table()?;
         for (i, row) in rows.iter().enumerate() {
             out.raw_set(i as i64 + 1, read_row(lua, row)?)?;
@@ -697,19 +793,23 @@ impl SqliteTransaction {
     }
 
     pub(crate) async fn commit(&self) -> mlua::Result<()> {
-        let mut guard = self.tx.lock().await;
-        if let Some(tx) = guard.take() {
+        let mut slot = self.slot.lock().await;
+        slot.check_unseen().await;
+        match std::mem::replace(&mut *slot, Slot::Finished) {
             // A failed commit drops `tx`, which rolls back.
-            tx.commit()
+            Slot::Open { tx, .. } => tx
+                .commit()
                 .await
-                .map_err(|e| Error::runtime(format!("lur.db.tx: commit: {e}")))?;
+                .map_err(|e| Error::runtime(format!("lur.db.tx: commit: {e}"))),
+            Slot::RolledBack(cause) => Err(rolled_back(&cause)),
+            Slot::Finished => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) async fn rollback(&self) {
-        let mut guard = self.tx.lock().await;
-        if let Some(tx) = guard.take() {
+        let mut slot = self.slot.lock().await;
+        if let Slot::Open { tx, .. } = std::mem::replace(&mut *slot, Slot::Finished) {
+            // If this fails, the pool discards the connection instead.
             let _ = tx.rollback().await;
         }
     }
@@ -719,13 +819,13 @@ impl SqliteTransaction {
 // connection, exposing one returned mid-transaction. Shared with db.rs tests.
 #[cfg(test)]
 pub(super) async fn max1_backend(dir: &std::path::Path) -> SqliteBackend {
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
     let opts = SqliteConnectOptions::new()
         .filename(dir.join("cancel.db"))
         .create_if_missing(true)
         .busy_timeout(std::time::Duration::from_millis(200))
         .journal_mode(SqliteJournalMode::Wal);
-    let pool = SqlitePoolOptions::new()
+    let pool = restricted_pool_options()
         .max_connections(1)
         .connect_with(opts)
         .await
@@ -832,6 +932,73 @@ mod tests {
         });
     }
 
+    // A cached statement runs without asking the authorizer again, so one permitted only
+    // because a tx was open must not be cached.
+    #[test]
+    fn sqlite_savepoint_run_in_a_tx_is_still_refused_outside_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = max1_backend(dir.path()).await;
+            let lua = Lua::new();
+            let statements = ["savepoint s", "SavePoint t; SELECT 1"];
+
+            let tx = backend.begin().await.unwrap();
+            for sql in statements {
+                tx.exec(&lua, sql.to_string(), vec![]).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+
+            for sql in statements {
+                let outcome = backend.exec(&lua, sql.to_string(), vec![]).await;
+                let err = outcome.err().expect(sql).to_string();
+                assert!(err.contains("not authorized"), "{sql}: {err}");
+            }
+        });
+    }
+
+    // `last_insert_rowid()` belongs to the connection: a new one answers 0.
+    #[test]
+    fn sqlite_only_a_pragma_stored_on_the_connection_costs_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = max1_backend(dir.path()).await;
+            let lua = Lua::new();
+            let run = async |sql: &str| {
+                backend.exec(&lua, sql.to_string(), vec![]).await.unwrap();
+            };
+            let read = async |sql: &str| -> i64 {
+                let rows = backend.query(&lua, sql.to_string(), vec![]).await;
+                let row: Table = rows.unwrap().get(1).unwrap();
+                row.get("n").unwrap()
+            };
+            let last_insert = "SELECT last_insert_rowid() AS n";
+
+            run("INSERT INTO lur_kv (key, value) VALUES ('k', 'v')").await;
+            for sql in [
+                "PRAGMA user_version = 3",
+                "PRAGMA main.application_id = 4",
+                "PRAGMA table_info(lur_kv)",
+            ] {
+                run(sql).await;
+                assert_ne!(read(last_insert).await, 0, "{sql} cost the connection");
+            }
+
+            run("PRAGMA temp.user_version = 5").await;
+            assert_eq!(read(last_insert).await, 0, "the connection was reused");
+            let rows = backend.query(&lua, "PRAGMA temp.user_version".to_string(), vec![]);
+            let left: Table = rows.await.unwrap().get(1).unwrap();
+            assert_eq!(left.get::<i64>("user_version").unwrap(), 0);
+        });
+    }
+
     // Dropping an unfinished tx rolls back and frees the sole connection.
     #[test]
     fn sqlite_dropped_tx_rolls_back() {
@@ -854,7 +1021,7 @@ mod tests {
             .unwrap();
             drop(tx); // simulate a future cancelled mid-transaction
 
-            // Only succeeds once the detached rollback releases the connection.
+            // Only succeeds once the dropped tx's connection has left the pool.
             let tx2 = backend
                 .begin()
                 .await
@@ -906,9 +1073,9 @@ mod tests {
                 _ = &mut fut => panic!("kv_update should park in the transform"),
                 () = entered.notified() => {}
             }
-            drop(fut); // cancel mid-transform → dropping the sqlx Transaction rolls back
+            drop(fut); // cancel mid-transform
 
-            // Blocks until the detached rollback frees the sole connection.
+            // Blocks until the pool has replaced the sole connection.
             let got = backend.kv_get(&lua, "k".to_string()).await.unwrap();
             assert_eq!(got, Value::Nil, "cancelled update must not commit");
             let tx = backend
