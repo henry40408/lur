@@ -19,7 +19,7 @@
 //! wrapper doubled the cost of a resume and added frames to tracebacks; an
 //! mlua Rust function would turn error values into `mlua::Error`s.
 //!
-//! Safety: these are the only `unsafe` functions in `lur`. They run as Lua C
+//! Safety: the functions here run as Lua C
 //! functions, so a Lua error raised in them (argument checks, `lua_error`,
 //! out of memory) unwinds their frames: no frame here holds a value with a
 //! destructor at such a point. Rust panics never cross into Luau

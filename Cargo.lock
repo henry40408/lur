@@ -1552,6 +1552,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "libsqlite3-sys",
  "md-5",
  "mlua",
  "percent-encoding",

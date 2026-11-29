@@ -52,7 +52,8 @@ One binary, two modes, one shared core:
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
-| `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; the crate's only `unsafe`. |
+| `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
+| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. These two modules hold all the crate's `unsafe` code. |
 
 ## Shared core: `build_lua`
 
@@ -318,6 +319,12 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   It wraps single-statement writes (`db.exec`, `kv.add`/`cas`/`incr`/`decr`), `begin`, and
   `open_pool` (connect + `lur_kv` DDL), i.e. only where no user code has run, so a retry never
   duplicates a side effect.
+- **Invariant: every connection is restricted before use** (`storage/sqlite/lockdown.rs`,
+  installed by the pool's `after_connect`), so script SQL stays within the `--db` database:
+  `ATTACH`, `DETACH`, `VACUUM INTO` a named file and pragmas with a process-wide or
+  filesystem effect are refused, the `fts3_tokenizer` function is removed, and defensive mode
+  is on. A connection that cannot be restricted is never used. Open any new connection to that
+  database with the same pool options. The module docs give the reasons and limits.
 
 ### Postgres (`storage/postgres.rs`)
 
@@ -480,7 +487,7 @@ Invariants:
     a deadlock; the late `finish` only stores, CAS on version 0). Forwarding the sentinel is
     undocumented mlua behaviour.
   - The replacements are Luau's `lcorolib.cpp` functions (`coresumey`/`auxresume`/`auxwrapy`)
-    over the public C API in `state/resume.rs`, the crate's only `unsafe`; `tests/coroutine.rs`
+    over the public C API in `state/resume.rs`, which needs `unsafe`; `tests/coroutine.rs`
     compares error messages, `luaL_where` prefixes, `debug.info` names and tracebacks with the
     builtins.
   - Rejected: a Lua wrapper around the builtins (resume micro-benchmarks +112–127%, VM cold
