@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795946068934,
+  "lastUpdate": 1795950465117,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10325,6 +10325,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1409900,
             "range": "± 29880",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b0fa4160d5248385b5f6176c13bc0df5f1dc8c58",
+          "message": "chore(deps): upgrade cargo dependencies and ignore chrono advisories (#262)\n\nUpgrade ammonia, clap, sqlx, toml and url, and move libsqlite3-sys to\n0.40.0. This fixes RUSTSEC-2026-0592, -0533 and -0459, so the last two\ntemporary ignores are removed.\n\nIgnore RUSTSEC-2026-0543 and -0555: chrono and chrono-tz are\nunmaintained and have no patched release. Tracked in #261.\n\ntoml_parser stays at 1.1.6 because 1.1.7 is younger than the 7-day\ncooldown.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T19:02:42+08:00",
+          "tree_id": "d5c5f163107833a5cd9061ab9afcd9c87057f0e7",
+          "url": "https://github.com/henry40408/lur/commit/b0fa4160d5248385b5f6176c13bc0df5f1dc8c58"
+        },
+        "date": 1795950464399,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 387266,
+            "range": "± 10105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5669,
+            "range": "± 419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 187548,
+            "range": "± 2553",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 19225207,
+            "range": "± 283117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3529549,
+            "range": "± 16959",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1889223,
+            "range": "± 15300",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2035574,
+            "range": "± 11805",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2170938,
+            "range": "± 41800",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1281296,
+            "range": "± 28221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1458863,
+            "range": "± 24523",
             "unit": "ns/iter"
           }
         ]
