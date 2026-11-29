@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795963627981,
+  "lastUpdate": 1795969117420,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11021,6 +11021,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 298981,
             "range": "± 2819",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dadd3b492293551e3efbb898f50c0d416fe54241",
+          "message": "fix(storage): reserve transaction control for lur.db.tx (#269)\n\nScripts can no longer run transaction statements: the SQLite authorizer\nrefuses them, and on Postgres lur checks the first words of the SQL.\n\nA db.tx whose transaction SQLite rolled back by itself now fails and\nruns nothing further, instead of letting later statements commit one by\none.\n\nA SQLite connection that is mid-transaction, or on which script SQL\nchanged a connection setting or created a temporary object, is closed\ninstead of reused.\n\nErrors raised in an aborted Postgres transaction now carry the message of\nthe statement that aborted it.\n\nBREAKING CHANGE: BEGIN, COMMIT, END and ROLLBACK are refused, as are\nSTART TRANSACTION, ABORT, PREPARE TRANSACTION and COMMIT/ROLLBACK\nPREPARED on Postgres; use lur.db.tx. On SQLite, SAVEPOINT, RELEASE and\nROLLBACK TO work inside db.tx only, temporary objects and\nconnection-level PRAGMA settings last for one call or one db.tx, and\nrebuilding a table that foreign keys reference can no longer be done\natomically.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T00:14:22+08:00",
+          "tree_id": "bf383ed63268162aba0f8b6e9a6e3187ccb293ed",
+          "url": "https://github.com/henry40408/lur/commit/dadd3b492293551e3efbb898f50c0d416fe54241"
+        },
+        "date": 1795969116723,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 284797,
+            "range": "± 3387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4189,
+            "range": "± 53",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 145692,
+            "range": "± 2605",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16272046,
+            "range": "± 234065",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2611140,
+            "range": "± 16098",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1468620,
+            "range": "± 35802",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1575805,
+            "range": "± 12590",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2088272,
+            "range": "± 53341",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1071818,
+            "range": "± 16226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1225793,
+            "range": "± 15008",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 9026,
+            "range": "± 129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9456,
+            "range": "± 169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12705,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 240647,
+            "range": "± 790",
             "unit": "ns/iter"
           }
         ]
