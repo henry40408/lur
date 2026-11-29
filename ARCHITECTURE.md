@@ -62,7 +62,8 @@ Both modes build VMs via [`runtime::build_lua`](src/runtime.rs). Order is load-b
 
 1. **Strip `require`, `getfenv`, `setfenv`, `loadstring`.** They survive `sandbox(true)`:
    `require` reads `.luau` files off disk (bypassing `lur.fs`); the other three reach the
-   writable global env, letting values bleed across requests on a pooled VM.
+   writable global env itself, which a script could use to get around
+   [per-call isolation](#per-call-isolation) on a pooled VM.
 2. **`capabilities::install`** builds the `lur` table — must precede the freeze — and, as its
    last step, marks every capability table read-only (nested ones, e.g. `lur.crypto.hex`, are
    frozen by their own capability). `luaL_sandbox` only freezes one level, so without this
@@ -199,9 +200,10 @@ the app (ids wouldn't line up).
 Pool { available: Mutex<Vec<Vm>>, permits: Semaphore }
 ```
 
-`checkout()` acquires a permit, then pops a VM. The `CheckedOut` guard pushes the VM back on
+`checkout()` acquires a permit, pops a VM and restores its globals (see
+[Per-call isolation](#per-call-isolation)). The `CheckedOut` guard pushes the VM back on
 `Drop` *before* releasing the permit, so a woken waiter always finds a VM. Exclusive ownership
-per call is what makes the per-call env swap safe; pool size caps concurrent handlers.
+per call is what makes restoring the globals safe; pool size caps concurrent handlers.
 
 **Rationale.**
 
@@ -243,15 +245,31 @@ returning a partial body.
 
 ### Per-call isolation
 
-`fresh_env` makes a throwaway table whose `__index` is the frozen globals and sets it as the
-handler/cron env: reads fall through, writes are discarded after the call. Together with
-stripping `getfenv`/`setfenv`/`loadstring`, this prevents cross-request global bleed.
+All script code in a VM shares one writable globals table over the frozen builtins.
+`LoadedGlobals` records its entries once `app.lua` has run, and `checkout()` puts them back
+before anything runs: globals a previous run added are gone, and ones it changed or removed
+return. Together with stripping `getfenv`/`setfenv`/`loadstring` (no script can hold the
+table itself), this prevents cross-request global bleed.
 
 **Rationale.**
 
-- **Upvalues persist across requests on a pooled VM** and can't be prevented (inherent to
-  closures). `fresh_env` only isolates globals. Rule: never stash request data in an
-  upvalue; use `lur.state`/`lur.kv`.
+- **One table, restored, because every function must agree on what a global is.** A
+  throwaway environment set on the handler alone reaches neither the functions `app.lua`
+  defined at load, which keep writing to the shared table, nor closures kept from an earlier
+  run, which keep that run's environment.
+- **Rejected:** a proxy environment forwarding to a per-run table (every global access goes
+  through metatables, and Luau drops its import and fastcall optimisations); re-running
+  `app.lua` for every call (repeats its load-time side effects).
+- **Restore on checkout, not on return**, so a run that was dropped midway needs no cleanup
+  of its own, and a failed restore fails that call instead of passing unnoticed.
+- **Restoring and building `req` retry once after a full GC** if they run out of memory.
+  Luau does not collect when an allocation fails, so garbage left under the `--memory` cap by
+  a run that ended normally would otherwise fail every later call on that VM.
+- **Host code does not read the globals during a run.** It takes the builtins it needs at
+  install, or while building `req`, since a run may shadow `lur` or `string`.
+- **Only global bindings are restored.** What a run writes into a table or upvalue created
+  at load persists on that VM and can't be prevented. Rule: never stash request data there;
+  use `lur.state`/`lur.kv`.
 
 ### Cron
 

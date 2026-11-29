@@ -42,6 +42,8 @@ pub(crate) struct ServeCtx {
     /// `lur.validate.try` as installed. `lur.*` is read-only, so this is defense
     /// in depth: validation results stay unforgeable even if that regresses.
     pub try_fn: Function,
+    /// `lur.json.decode` as installed: a run may shadow the global `lur`.
+    pub decode_fn: Function,
 }
 
 /// Status must be an integer in `400..=599`.
@@ -200,6 +202,9 @@ fn abort_fn(
         try_fn: lur
             .get::<Table>("validate")
             .and_then(|v| v.get::<Function>("try"))?,
+        decode_fn: lur
+            .get::<Table>("json")
+            .and_then(|j| j.get::<Function>("decode"))?,
     };
     let inner = {
         let ctx = ctx.clone();

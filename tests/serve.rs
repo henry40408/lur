@@ -427,6 +427,214 @@ fn global_writes_do_not_bleed_across_requests() {
     );
 }
 
+/// A single-VM server, so consecutive requests reuse one VM.
+fn serve_one_vm(source: &str) -> Server {
+    Server::load(
+        source,
+        RuntimeConfig {
+            pool_size: 1,
+            ..Default::default()
+        },
+    )
+    .expect("app loads")
+}
+
+fn body_of(server: &Server, path: &str) -> String {
+    let response = server.dispatch("GET", path, b"").expect("dispatch ok");
+    String::from_utf8(response.body).expect("utf-8 body")
+}
+
+#[test]
+fn globals_written_by_load_time_functions_do_not_bleed_across_requests() {
+    let s = serve_one_vm(
+        "local function bump() hits = (hits or 0) + 1 return tostring(hits) end\n\
+         lur.serve.http('GET', '/h', function() return { body = bump() } end)",
+    );
+    assert_eq!(body_of(&s, "/h"), "1");
+    assert_eq!(body_of(&s, "/h"), "1");
+}
+
+#[test]
+fn every_request_starts_from_the_globals_set_at_load() {
+    let s = serve_one_vm(
+        "limit, name = 10, 'app'\n\
+         local function overwrite() limit, name = 99, nil end\n\
+         lur.serve.http('GET', '/write', function()\n\
+         \toverwrite() limit = limit + 1 return { body = tostring(limit) }\n\
+         end)\n\
+         lur.serve.http('GET', '/read', function()\n\
+         \treturn { body = limit .. ',' .. tostring(name) }\n\
+         end)",
+    );
+    assert_eq!(body_of(&s, "/write"), "100");
+    assert_eq!(body_of(&s, "/read"), "10,app");
+}
+
+#[test]
+fn load_time_functions_see_the_globals_a_handler_writes() {
+    let s = serve_one_vm(
+        "local function who() return tostring(user) end\n\
+         lur.serve.http('GET', '/u', function() user = 'ann' return { body = who() } end)",
+    );
+    assert_eq!(body_of(&s, "/u"), "ann");
+}
+
+#[test]
+fn functions_kept_from_an_earlier_request_use_the_current_globals() {
+    let s = serve_one_vm(
+        "local kept = {}\n\
+         local function use()\n\
+         \treturn { body = table.concat({ kept.count(), kept.co(), kept.object.x }, ',') }\n\
+         end\n\
+         lur.serve.http('GET', '/keep', function()\n\
+         \tseen = 'first'\n\
+         \tkept.count = function() count = (count or 0) + 1 return count end\n\
+         \tkept.co = coroutine.wrap(function() while true do coroutine.yield(seen) end end)\n\
+         \tkept.object = setmetatable({}, { __index = function() return seen end })\n\
+         \treturn use()\n\
+         end)\n\
+         lur.serve.http('GET', '/use', function() seen = 'second' return use() end)",
+    );
+    assert_eq!(body_of(&s, "/keep"), "1,first,first");
+    assert_eq!(body_of(&s, "/use"), "1,second,second");
+}
+
+#[test]
+fn a_timed_out_request_leaves_no_globals_behind() {
+    let s = serve_with_timeout(
+        "local function mark() stuck = true end\n\
+         lur.serve.http('GET', '/spin', function() mark() while true do end end)\n\
+         lur.serve.http('GET', '/read', function() return { body = tostring(stuck) } end)",
+        50,
+    );
+    assert_eq!(s.dispatch("GET", "/spin", b"").unwrap().status, 503);
+    assert_eq!(body_of(&s, "/read"), "nil");
+}
+
+#[test]
+fn a_request_that_overwrites_lur_does_not_affect_the_next() {
+    let s = serve_one_vm(
+        "local function overwrite() lur = false end\n\
+         lur.serve.http('GET', '/overwrite', function() overwrite() return {} end)\n\
+         lur.serve.http('GET', '/j', function() return { body = lur.json.encode({ ok = true }) } end)",
+    );
+    s.dispatch("GET", "/overwrite", b"").expect("dispatch ok");
+    assert_eq!(body_of(&s, "/j"), r#"{"ok":true}"#);
+}
+
+#[test]
+fn every_cron_run_starts_from_the_globals_set_at_load() {
+    let s = serve_one_vm(
+        "local function bump() runs = (runs or 0) + 1 lur.state.set('runs', runs) end\n\
+         lur.serve.cron('0 0 0 1 1 *', bump, { name = 'bump' })\n\
+         lur.serve.http('GET', '/runs', function()\n\
+         \treturn { body = lur.state.get('runs') .. ',' .. tostring(runs) }\n\
+         end)",
+    );
+    for _ in 0..2 {
+        assert!(s.fire_cron("bump").expect("cron runs"));
+    }
+    assert_eq!(body_of(&s, "/runs"), "1,nil");
+}
+
+/// A single-VM server with an 8 MiB memory cap.
+fn serve_capped(source: &str) -> Server {
+    Server::load(
+        source,
+        RuntimeConfig {
+            pool_size: 1,
+            memory_limit: 8 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .expect("app loads")
+}
+
+/// Leaves the memory cap full of garbage. `response` is allocated at load so a
+/// handler can still return after `fill`.
+const FILL_THE_CAP: &str = "
+local response = { body = 'ok' }
+local function fill()
+  local head
+  for _, size in { 65536, 4096, 256, 16, 1 } do
+    pcall(function() while true do head = { head, string.rep('x', size) } end end)
+  end
+end
+";
+
+/// A run that ends normally with the memory cap full of garbage must not leave
+/// the VM unable to start another.
+#[test]
+fn a_run_that_fills_the_memory_cap_leaves_the_vm_usable() {
+    let s = serve_capped(&format!(
+        "{FILL_THE_CAP}
+         lur.serve.http('GET', '/fill', function() pcall(fill) return response end)
+         lur.serve.http('GET', '/ping', function() return {{ body = 'pong' }} end)"
+    ));
+    for _ in 0..5 {
+        assert_eq!(body_of(&s, "/fill"), "ok");
+        assert_eq!(body_of(&s, "/ping"), "pong");
+    }
+}
+
+/// The same when putting the globals back has to allocate: the first route
+/// makes the globals table rehash to a smaller size before it fills the cap.
+#[test]
+fn globals_are_restored_after_a_run_that_fills_the_memory_cap() {
+    let declare: Vec<String> = (0..1000).map(|i| format!("g{i} = {i}")).collect();
+    let clear: Vec<String> = (0..1000).map(|i| format!("g{i} = nil")).collect();
+    // Live keys plus churn: without both, the table does not shrink.
+    let keep: Vec<String> = (0..50).map(|i| format!("keep{i} = {i}")).collect();
+    let churn: Vec<String> = (0..2000).map(|i| format!("x{i} = 1 x{i} = nil")).collect();
+    let s = serve_capped(&format!(
+        "{FILL_THE_CAP}
+         {declare}
+         lur.serve.http('GET', '/shrink-and-fill', function()
+           {clear}
+           {keep}
+           {churn}
+           pcall(fill)
+           return response
+         end)
+         lur.serve.http('GET', '/read', function() return {{ body = tostring(g999) }} end)",
+        declare = declare.join(" "),
+        clear = clear.join(" "),
+        keep = keep.join(" "),
+        churn = churn.join(" "),
+    ));
+    for _ in 0..3 {
+        assert_eq!(body_of(&s, "/shrink-and-fill"), "ok");
+        assert_eq!(body_of(&s, "/read"), "999");
+    }
+}
+
+#[test]
+fn a_request_that_overwrites_builtins_does_not_change_host_helpers() {
+    let s = serve_one_vm(
+        "local schema = lur.validate.object({ x = lur.validate.int() })\n\
+         lur.serve.http('POST', '/body', function(req)\n\
+         \tlur = { json = { decode = function() return { x = 42 } end } }\n\
+         \treturn { body = tostring(req.valid_body(schema).x) }\n\
+         end)\n\
+         lur.serve.http('GET', '/pattern', function()\n\
+         \tstring = { find = function() error('overwritten') end }\n\
+         \tlocal ok = pcall(lur.validate.str, { pattern = 'a' })\n\
+         \treturn { body = tostring(ok) }\n\
+         end)",
+    );
+    let response = s
+        .dispatch_raw(&RawRequest {
+            method: "POST".into(),
+            path: "/body".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"x":1}"#.to_vec(),
+            ..Default::default()
+        })
+        .expect("dispatch ok");
+    assert_eq!(response.body, b"1");
+    assert_eq!(body_of(&s, "/pattern"), "true");
+}
+
 #[test]
 fn handlers_cannot_reach_the_global_env_escapes() {
     // getfenv/setfenv/loadstring would reach the shared global env.
@@ -455,8 +663,8 @@ fn multi_vm_pool_resolves_routes_on_every_vm() {
 }
 
 #[test]
-fn isolated_handler_still_reads_real_globals() {
-    // The per-call env falls through to real globals like lur.json.
+fn a_handler_still_reads_the_builtins() {
+    // Globals of its own do not hide the builtins, e.g. lur.json.
     let s = serve(
         "lur.serve.http('GET', '/j', function(req)\n\
          \treturn { body = lur.json.encode({ ok = true }) }\n\

@@ -103,8 +103,8 @@ Every capability is denied until a policy grants it. Two profiles set the baseli
 `setfenv`, and `loadstring` are removed (they would reach the writable global
 environment). `string`, `table`, `math`, `bit32`, `utf8`, and `coroutine` remain. Globals
 and the whole `lur.*` tree (nested tables included) are frozen, so scripts cannot monkeypatch
-`lur.*`; in server mode each request/job runs in a fresh environment whose writes
-are discarded, so no state leaks across calls.
+`lur.*`; in server mode every request/job starts from the globals `app.lua` left at load
+(see [Server mode](#server-mode-lur-serve)).
 
 ## CLI reference
 
@@ -765,6 +765,13 @@ Process-wide state shared across the VM pool, primitives only.
 
 Handlers are registered once at load time. On `SIGTERM`/`SIGINT`, in-flight requests and
 cron runs drain within `--shutdown-grace`.
+
+- **Globals are per call.** Every request and cron run starts from the globals `app.lua`
+  left at load. Within a run, all functions see the same globals; what the run writes to a
+  global is gone before the next.
+- **Tables and upvalues are not copied.** A table or local that `app.lua` created at load
+  keeps what a run writes into it, for later runs on the same VM. Do not store request data
+  there; use [`lur.state`](#lurstate) or `lur.kv`.
 
 #### Routing: `lur.serve.http(method, path, handler)`
 

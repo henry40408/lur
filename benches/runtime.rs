@@ -4,7 +4,8 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use lur::runtime::Runtime;
+use lur::runtime::{Runtime, RuntimeConfig};
+use lur::serve::Server;
 
 /// Building a fresh sandboxed VM.
 fn vm_cold_start(c: &mut Criterion) {
@@ -115,6 +116,42 @@ fn coroutine_resume_loop(c: &mut Criterion) {
     });
 }
 
+/// A single-VM server for the dispatch benchmarks.
+fn bench_server(source: &str) -> Server {
+    let config = RuntimeConfig {
+        pool_size: 1,
+        ..Default::default()
+    };
+    Server::load(source, config).expect("app loads")
+}
+
+/// One request to apps that define more and more globals: prices what a pooled
+/// VM pays per run around its handler.
+fn serve_dispatch_by_globals(c: &mut Criterion) {
+    for count in [0, 10, 100] {
+        let globals: Vec<String> = (0..count).map(|i| format!("g{i} = {i}")).collect();
+        let server = bench_server(&format!(
+            "{} lur.serve.http('GET', '/', function() return {{ body = 'ok' }} end)",
+            globals.join(" ")
+        ));
+        c.bench_function(&format!("serve_dispatch_{count}_globals"), |b| {
+            b.iter(|| server.dispatch("GET", "/", black_box(b"")).unwrap());
+        });
+    }
+}
+
+/// Global reads and builtin calls inside a served handler.
+fn serve_dispatch_global_loop(c: &mut Criterion) {
+    let server = bench_server(
+        "step = 1 lur.serve.http('GET', '/', function() \
+           local s = 0 for i = 1, 10000 do s = s + math.floor(i) + step end \
+           return { body = tostring(s) } end)",
+    );
+    c.bench_function("serve_dispatch_global_loop_10k", |b| {
+        b.iter(|| server.dispatch("GET", "/", black_box(b"")).unwrap());
+    });
+}
+
 criterion_group!(
     benches,
     vm_cold_start,
@@ -126,6 +163,8 @@ criterion_group!(
     state_fetch_hit,
     state_fetch_concurrent_miss,
     coroutine_wrap_generator,
-    coroutine_resume_loop
+    coroutine_resume_loop,
+    serve_dispatch_by_globals,
+    serve_dispatch_global_loop
 );
 criterion_main!(benches);
