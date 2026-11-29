@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795952819044,
+  "lastUpdate": 1795956046350,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10661,6 +10661,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1418383,
             "range": "± 35130",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f5c6f8ebe71675dfc43d406c18254f10b7eb8187",
+          "message": "fix: tighten script loading, redirects and address checks (#265)\n\n- Load user scripts as source text only; precompiled bytecode is refused.\n- Require an http or https URL as the `lur.html.sanitize` base.\n- Follow `lur.http` redirects in lur, so that credential headers and `Host`\n  stay with the origin the script addressed.\n- Treat 168.63.129.16 and SIIT-embedded private IPv4 addresses as private.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T20:37:02+08:00",
+          "tree_id": "38c2e18380a59a2b85ddfb997b768422abab69e2",
+          "url": "https://github.com/henry40408/lur/commit/f5c6f8ebe71675dfc43d406c18254f10b7eb8187"
+        },
+        "date": 1795956045556,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 238800,
+            "range": "± 2038",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3568,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 320546,
+            "range": "± 903",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16105697,
+            "range": "± 99226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2438627,
+            "range": "± 11884",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1439665,
+            "range": "± 12328",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1485993,
+            "range": "± 27610",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2202911,
+            "range": "± 40572",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1277947,
+            "range": "± 10070",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1624173,
+            "range": "± 9700",
             "unit": "ns/iter"
           }
         ]
