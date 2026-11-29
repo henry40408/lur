@@ -1,8 +1,9 @@
 //! A transaction on a connection pinned until it ends. Script SQL cannot issue transaction
 //! statements (see `lockdown`), so only this code begins and ends one.
 //!
-//! Dropping a `PinnedTransaction` that has not ended (cancellation, a failed `COMMIT`) returns
-//! its connection mid-transaction; the pool then discards it, which rolls back.
+//! Dropping a `PinnedTransaction` that has not ended (cancellation, a failed `COMMIT`) abandons
+//! its connection (see `cancel`) and returns it mid-transaction; the pool then discards it,
+//! which rolls back.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -73,9 +74,22 @@ impl PinnedTransaction {
         Ok(!lockdown::is_autocommit(&mut self.conn).await?)
     }
 
+    pub(super) fn session(&self) -> Arc<Session> {
+        self.session.clone()
+    }
+
     /// Hand back the connection once no transaction is open on it.
     pub(super) fn leave(self) {
         self.session.leave_transaction();
+    }
+}
+
+impl Drop for PinnedTransaction {
+    fn drop(&mut self) {
+        // Still open, so whoever ran it has given up: nothing more of it may run or commit.
+        if self.session.is_in_transaction() {
+            self.session.abandon();
+        }
     }
 }
 
