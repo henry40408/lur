@@ -7,26 +7,53 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use sqlx::Sqlite;
 use sqlx::pool::PoolConnection;
-use sqlx::sqlite::{SqliteConnection, SqlitePool};
+use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow};
+use sqlx::{Row, Sqlite};
 
+use super::super::ForeignKeys;
 use super::lockdown;
 use super::session::Session;
 
 pub(super) struct PinnedTransaction {
     conn: PoolConnection<Sqlite>,
     session: Arc<Session>,
+    foreign_keys: ForeignKeys,
 }
 
 impl PinnedTransaction {
     /// `BEGIN IMMEDIATE`: take the write lock up front.
-    pub(super) async fn begin(pool: &SqlitePool) -> sqlx::Result<Self> {
+    pub(super) async fn begin(pool: &SqlitePool, foreign_keys: ForeignKeys) -> sqlx::Result<Self> {
         let mut conn = pool.acquire().await?;
         let session = lockdown::session(&mut conn).await?;
+        if foreign_keys == ForeignKeys::CheckedAtCommit {
+            // Marked first: however this call ends, the pool must not hand the connection on.
+            session.mark_altered();
+            // `SQLite` takes this only outside a transaction.
+            sqlx::raw_sql("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await?;
+        }
         session.run_control(&mut conn, "BEGIN IMMEDIATE").await?;
         session.enter_transaction();
-        Ok(Self { conn, session })
+        Ok(Self {
+            conn,
+            session,
+            foreign_keys,
+        })
+    }
+
+    /// Describe a row that breaks a foreign key, if this transaction left them unchecked.
+    pub(super) async fn foreign_key_violation(&mut self) -> sqlx::Result<Option<String>> {
+        if self.foreign_keys == ForeignKeys::Enforced {
+            return Ok(None);
+        }
+        // The pragma, not `pragma_foreign_key_check`, which a table of that name would hide.
+        let row = sqlx::query("PRAGMA foreign_key_check")
+            .persistent(false)
+            .fetch_optional(&mut *self.conn)
+            .await?;
+        row.map(|row| describe_violation(&row)).transpose()
     }
 
     pub(super) async fn commit(mut self) -> sqlx::Result<()> {
@@ -64,6 +91,18 @@ impl DerefMut for PinnedTransaction {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.conn
     }
+}
+
+/// Put a row of `PRAGMA foreign_key_check` into words.
+fn describe_violation(row: &SqliteRow) -> sqlx::Result<String> {
+    let table: String = row.try_get(0)?;
+    // NULL for a `WITHOUT ROWID` table.
+    let rowid: Option<i64> = row.try_get(1)?;
+    let parent: String = row.try_get(2)?;
+    let which = rowid.map_or_else(|| "a row".to_owned(), |id| format!("rowid {id}"));
+    Ok(format!(
+        "{which} of table {table:?} has no matching row in {parent:?}"
+    ))
 }
 
 /// Whether a script statement run inside a transaction may stay in the statement cache. The

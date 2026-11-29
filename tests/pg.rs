@@ -136,6 +136,24 @@ fn pg_tx_commits_and_rolls_back() {
 }
 
 #[test]
+fn pg_tx_refuses_the_foreign_keys_option() {
+    let Some(rt) = pg_runtime() else { return };
+    rt.run(
+        r"
+for _, value in ipairs({ true, false }) do
+  local ran = false
+  local ok, err = pcall(lur.db.tx, function() ran = true end, { foreign_keys = value })
+  assert(not ok and not ran)
+  err = tostring(err)
+  assert(err:find('lur.db.tx: opts.foreign_keys is only supported on SQLite', 1, true), err)
+end
+lur.db.tx(function() end, {})
+",
+    )
+    .expect("the option is refused");
+}
+
+#[test]
 fn pg_exec_binds_each_call_with_its_own_types() {
     let Some(rt) = pg_runtime() else { return };
     let t = unique("pg_exec_types");

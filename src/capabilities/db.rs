@@ -9,7 +9,8 @@ use mlua::{Error, Function, Lua, MultiValue, Table, Value, Variadic};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use crate::capabilities::storage::Shared;
+use crate::capabilities::storage::{ForeignKeys, Shared};
+use crate::capabilities::validate::opts_of;
 use crate::runtime::RunError;
 
 /// Install `lur.db`. Returns the shared backend handle so `kv::install` reuses it.
@@ -53,9 +54,12 @@ pub(crate) fn install(
     }
     {
         let shared = shared.clone();
-        let tx = lua.create_async_function(move |lua, func: Function| {
+        let tx = lua.create_async_function(move |lua, (func, opts): (Function, Value)| {
             let shared = shared.clone();
-            async move { run_tx(lua, &shared, func).await }
+            async move {
+                let foreign_keys = foreign_keys_opt(opts)?;
+                run_tx(lua, &shared, TxCall { func, foreign_keys }).await
+            }
         })?;
         db.set("tx", tx)?;
     }
@@ -64,13 +68,37 @@ pub(crate) fn install(
     Ok(shared)
 }
 
+/// What one `db.tx` call asked for.
+struct TxCall {
+    func: Function,
+    foreign_keys: Option<ForeignKeys>,
+}
+
+/// `opts` of `db.tx`. An unknown key is an error: a misspelt `foreign_keys` would otherwise
+/// leave `ON DELETE` actions running.
+fn foreign_keys_opt(opts: Value) -> mlua::Result<Option<ForeignKeys>> {
+    let Some(opts) = opts_of(opts, "lur.db.tx", 2, &["foreign_keys"])? else {
+        return Ok(None);
+    };
+    match opts.raw_get("foreign_keys")? {
+        Value::Nil => Ok(None),
+        Value::Boolean(true) => Ok(Some(ForeignKeys::Enforced)),
+        Value::Boolean(false) => Ok(Some(ForeignKeys::CheckedAtCommit)),
+        other => Err(Error::runtime(format!(
+            "lur.db.tx: opts.foreign_keys must be boolean, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 /// Run `func(tx)`, committing on return and rolling back on error.
 ///
 /// The `tx` closures hold only `Weak` refs, so on cancellation the sole strong
 /// ref drops with this frame and rolls back now, not at Luau GC.
-async fn run_tx(lua: Lua, shared: &Shared, func: Function) -> mlua::Result<()> {
+async fn run_tx(lua: Lua, shared: &Shared, call: TxCall) -> mlua::Result<()> {
+    let TxCall { func, foreign_keys } = call;
     let backend = shared.ensure().await?;
-    let tx = Arc::new(backend.begin().await?);
+    let tx = Arc::new(backend.begin(foreign_keys).await?);
 
     let handle = lua.create_table()?;
     {
@@ -158,7 +186,11 @@ mod tests {
                 })
                 .unwrap();
 
-            let mut fut = Box::pin(run_tx(lua.clone(), &shared, func));
+            let call = TxCall {
+                func,
+                foreign_keys: None,
+            };
+            let mut fut = Box::pin(run_tx(lua.clone(), &shared, call));
             tokio::select! {
                 _ = &mut fut => panic!("run_tx should park in the transform"),
                 () = entered.notified() => {}
@@ -166,7 +198,8 @@ mod tests {
             drop(fut); // cancel mid-transform → strong Arc drops → rollback fires
 
             // Bounded so a regression fails fast instead of waiting out acquire.
-            let tx2 = tokio::time::timeout(Duration::from_secs(5), backend.begin())
+            let begin = backend.begin(None);
+            let tx2 = tokio::time::timeout(Duration::from_secs(5), begin)
                 .await
                 .expect("second begin must not hang: the connection must be released")
                 .expect("second begin must succeed after the cancelled tx rolled back");

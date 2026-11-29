@@ -688,7 +688,7 @@ types are native to the backend.
 | --- | --- | --- |
 | `exec(sql, ...params)` | `{ rows_affected, last_insert_id }` | |
 | `query(sql, ...params)` | rows (tables keyed by column) | |
-| `tx(fn)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
+| `tx(fn, opts?)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
 - Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
 - Use `tx` for transactions: `BEGIN`, `COMMIT` and `ROLLBACK` are refused. `SAVEPOINT`
@@ -717,6 +717,26 @@ lur.db.tx(function(tx)
 end)
 assert(#lur.db.query("SELECT id FROM t") == 2)
 assert(not pcall(lur.db.exec, "BEGIN"))
+```
+
+SQLite foreign keys are on, so dropping a referenced table runs `ON DELETE` actions. To
+rebuild such a table, turn them off for one transaction; `lur` checks every foreign key
+before it commits (SQLite only).
+
+```lua
+lur.db.exec("CREATE TABLE author (id INTEGER PRIMARY KEY)")
+lur.db.exec("CREATE TABLE book (author INTEGER REFERENCES author (id) ON DELETE CASCADE)")
+lur.db.exec("INSERT INTO author VALUES (1)")
+lur.db.exec("INSERT INTO book VALUES (1)")
+
+lur.db.tx(function(tx)
+  tx.exec("CREATE TABLE new_author (id INTEGER PRIMARY KEY, name TEXT)")
+  tx.exec("INSERT INTO new_author (id) SELECT id FROM author")
+  tx.exec("DROP TABLE author") -- with foreign keys on, this would delete the book
+  tx.exec("ALTER TABLE new_author RENAME TO author")
+end, { foreign_keys = false })
+
+assert(#lur.db.query("SELECT author FROM book") == 1)
 ```
 
 ### lur.kv

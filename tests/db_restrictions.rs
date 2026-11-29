@@ -447,6 +447,38 @@ assert(lur.kv.get('s') == 'x', 'kv.update')
 }
 
 #[test]
+fn foreign_keys_cannot_be_set_inside_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    run_in(
+        dir.path(),
+        r"
+local function check(expected)
+  return function(tx)
+    for _, sql in ipairs({
+      'PRAGMA foreign_keys = OFF',
+      'PRAGMA foreign_keys = ON',
+      'pragma Foreign_Keys(0)',
+      'PRAGMA main.foreign_keys = 0',
+      'SELECT 1; PRAGMA foreign_keys = 0',
+    }) do
+      refused(tx.exec, sql)
+      refused(tx.query, sql)
+    end
+    assert(tx.query('PRAGMA foreign_keys')[1].foreign_keys == expected)
+  end
+end
+-- Repeated, since a connection left with foreign keys off need not be the next one used.
+for _ = 1, 30 do
+  lur.db.tx(check(1))
+  lur.db.tx(check(0), { foreign_keys = false })
+  -- Outside a transaction it takes effect, so it stays permitted.
+  lur.db.exec('PRAGMA foreign_keys = OFF')
+end
+",
+    );
+}
+
+#[test]
 fn transaction_statements_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     run_in(

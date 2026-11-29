@@ -3,8 +3,9 @@
 //! hands it out.
 //!
 //! Refused: `ATTACH`, `DETACH`, `VACUUM INTO` a named file, the pragmas in `REFUSED_PRAGMAS`,
-//! transaction statements, and savepoint statements outside a `lur` transaction. The
-//! `fts3_tokenizer` function is removed. Defensive mode is on. Plain `VACUUM` works.
+//! transaction statements, savepoint statements outside a `lur` transaction, and setting
+//! `foreign_keys` inside one. The `fts3_tokenizer` function is removed. Defensive mode is on.
+//! Plain `VACUUM` works.
 //!
 //! A connection returns to the pool only if no transaction is open on it and script SQL left
 //! no setting or temporary object behind; otherwise the pool closes it.
@@ -43,6 +44,9 @@
 //!   opens a savepoint named `fts3`, so that name is also allowed while a statement is running,
 //!   which none is when a script's own statement is compiled. Rejected: allowing the name
 //!   anywhere, which gives scripts a transaction under it.
+//! - **`foreign_keys` is refused inside a transaction**, where `SQLite` silently ignores it: a
+//!   script that then rebuilds a referenced table would run its `ON DELETE` actions.
+//!   `db.tx`'s `foreign_keys` option sets it before the transaction begins.
 //! - **Discard, don't reset.** Restoring a connection by hand would have to track every
 //!   setting and kind of temporary object `SQLite` has; a new connection is clean by
 //!   construction. Any pragma given an argument counts as a change, unless it is in
@@ -302,6 +306,9 @@ fn permit_pragma(
     schema: Option<&CStr>,
 ) -> bool {
     if is_one_of(name, &REFUSED_PRAGMAS) {
+        return false;
+    }
+    if argument.is_some() && session.is_in_transaction() && is_one_of(name, &["foreign_keys"]) {
         return false;
     }
     if argument.is_some() && !leaves_connection_as_is(name, schema) {

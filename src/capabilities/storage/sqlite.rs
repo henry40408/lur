@@ -23,7 +23,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
+use super::{ForeignKeys, PurgeClock, Ttl, expiry_at, incr_result, now_ms};
 use crate::capabilities::null;
 use transaction::PinnedTransaction;
 
@@ -298,8 +298,8 @@ impl SqliteBackend {
     }
 
     /// `BEGIN IMMEDIATE` on a pinned connection, retrying on busy.
-    pub(crate) async fn begin(&self) -> mlua::Result<SqliteTransaction> {
-        let tx = retry_busy(|| PinnedTransaction::begin(&self.pool))
+    pub(crate) async fn begin(&self, foreign_keys: ForeignKeys) -> mlua::Result<SqliteTransaction> {
+        let tx = retry_busy(|| PinnedTransaction::begin(&self.pool, foreign_keys))
             .await
             .map_err(|e| Error::runtime(format!("lur.db.tx: begin: {e}")))?;
         Ok(SqliteTransaction {
@@ -574,7 +574,7 @@ impl SqliteBackend {
         func: Function,
         ttl_ms: Option<i64>,
     ) -> mlua::Result<Value> {
-        let mut tx = retry_busy(|| PinnedTransaction::begin(&self.pool))
+        let mut tx = retry_busy(|| PinnedTransaction::begin(&self.pool, ForeignKeys::Enforced))
             .await
             .map_err(|e| Error::runtime(format!("lur.kv.update: begin: {e}")))?;
 
@@ -750,6 +750,24 @@ fn rolled_back(cause: &str) -> Error {
     ))
 }
 
+/// Commit, unless the transaction ran without foreign keys and left one broken.
+async fn commit_checked(mut tx: PinnedTransaction) -> mlua::Result<()> {
+    let refusal = match tx.foreign_key_violation().await {
+        // A failed commit drops `tx`, which rolls back.
+        Ok(None) => {
+            return tx
+                .commit()
+                .await
+                .map_err(|e| Error::runtime(format!("lur.db.tx: commit: {e}")));
+        }
+        Ok(Some(violation)) => format!("lur.db.tx: foreign key check failed: {violation}"),
+        Err(e) => format!("lur.db.tx: foreign key check: {e}"),
+    };
+    // If this fails, the pool discards the connection instead.
+    let _ = tx.rollback().await;
+    Err(Error::runtime(refusal))
+}
+
 /// A script's statement inside a transaction.
 fn tx_query<'q>(sql: &'q str, params: &[Value]) -> mlua::Result<Query<'q>> {
     let query = sqlx::query(sqlx::AssertSqlSafe(sql));
@@ -796,11 +814,7 @@ impl SqliteTransaction {
         let mut slot = self.slot.lock().await;
         slot.check_unseen().await;
         match std::mem::replace(&mut *slot, Slot::Finished) {
-            // A failed commit drops `tx`, which rolls back.
-            Slot::Open { tx, .. } => tx
-                .commit()
-                .await
-                .map_err(|e| Error::runtime(format!("lur.db.tx: commit: {e}"))),
+            Slot::Open { tx, .. } => commit_checked(tx).await,
             Slot::RolledBack(cause) => Err(rolled_back(&cause)),
             Slot::Finished => Ok(()),
         }
@@ -946,7 +960,7 @@ mod tests {
             let lua = Lua::new();
             let statements = ["savepoint s", "SavePoint t; SELECT 1"];
 
-            let tx = backend.begin().await.unwrap();
+            let tx = backend.begin(ForeignKeys::Enforced).await.unwrap();
             for sql in statements {
                 tx.exec(&lua, sql.to_string(), vec![]).await.unwrap();
             }
@@ -1011,7 +1025,7 @@ mod tests {
             let backend = max1_backend(dir.path()).await;
             let lua = Lua::new();
 
-            let tx = backend.begin().await.unwrap();
+            let tx = backend.begin(ForeignKeys::Enforced).await.unwrap();
             tx.exec(
                 &lua,
                 "INSERT INTO lur_kv (key, value) VALUES ('k', 'v')".to_string(),
@@ -1023,7 +1037,7 @@ mod tests {
 
             // Only succeeds once the dropped tx's connection has left the pool.
             let tx2 = backend
-                .begin()
+                .begin(ForeignKeys::Enforced)
                 .await
                 .expect("second begin must succeed after the dropped tx rolled back");
             let rows = tx2
@@ -1079,7 +1093,7 @@ mod tests {
             let got = backend.kv_get(&lua, "k".to_string()).await.unwrap();
             assert_eq!(got, Value::Nil, "cancelled update must not commit");
             let tx = backend
-                .begin()
+                .begin(ForeignKeys::Enforced)
                 .await
                 .expect("connection must be reusable after a cancelled update");
             tx.rollback().await;
