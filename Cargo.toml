@@ -16,11 +16,9 @@ path = "src/main.rs"
 ammonia = "4.2.4"
 base64 = "0.23.0"
 cap-std = "4.0.3"
-# `chrono` -> `jiff` migration is blocked on replacing the `cron` crate.
-chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
-chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive", "env"] }
-cron = "0.17.0"
+# No `std` feature: it would keep `chrono` in Cargo.lock.
+croner = { version = "5.0.0", default-features = false, features = ["jiff"] }
 ego-tree = "0.11.0"
 encoding_rs = "0.8.42"
 futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
@@ -31,6 +29,7 @@ http-body-util = "0.1.3"
 httpdate = "1.0.3"
 hyper = { version = "1.10.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio", "server-graceful"] }
+jiff = { version = "1.0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # The copy sqlx links, for connection settings it does not expose. sqlx-sqlite's version range
 # and no features of its own, so sqlx alone decides how SQLite is built and updated.
 libsqlite3-sys = { version = ">=0.30.1, <0.41.0", default-features = false }

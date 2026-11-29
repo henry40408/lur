@@ -6,7 +6,7 @@
 //!
 //! - Integer milliseconds everywhere. `os.date("!…")` knows only local time and UTC, but feeds
 //!   need RFC 2822 with offsets and scraped sites need `Asia/Taipei`-style zones, so
-//!   `format*`/`parse` take an optional `tz` (IANA via `chrono-tz`, or a fixed offset).
+//!   `format*`/`parse` take an optional `tz` (IANA via `jiff`'s bundled tzdb, or a fixed offset).
 //! - `parse` without a format accepts a short fixed list on purpose (no guessing `dd/mm` vs
 //!   `mm/dd`: ambiguous input needs an explicit `fmt`). A DST gap raises; an overlap picks the
 //!   earlier instant.
@@ -71,9 +71,10 @@ fn install_parsers(lua: &Lua, time: &Table) -> Result<(), RunError> {
         let s = s
             .to_str()
             .map_err(|e| Error::runtime(format!("lur.time.parse_rfc3339: {e}")))?;
-        let dt = chrono::DateTime::parse_from_rfc3339(&s)
+        let ts: jiff::Timestamp = s
+            .parse()
             .map_err(|e| Error::runtime(format!("lur.time.parse_rfc3339: {e}")))?;
-        Ok(dt.timestamp_millis())
+        Ok(ts.as_millisecond())
     })?;
     time.set("parse_rfc3339", parse_rfc3339)?;
 

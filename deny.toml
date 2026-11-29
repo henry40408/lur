@@ -14,13 +14,7 @@ yanked = "deny"
 # Since cargo-deny 0.22 the default covers only direct dependencies; fail on any
 # unmaintained crate in the graph.
 unmaintained = "all"
-ignore = [
-    # chrono, chrono-tz: unmaintained, no patched release; not a vulnerability. The
-    # IANA data bundled by chrono-tz stops updating. Removal needs a jiff migration,
-    # including replacing the `cron` crate.
-    "RUSTSEC-2026-0543",
-    "RUSTSEC-2026-0555",
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -47,8 +41,8 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-# Duplicate versions are unavoidable transitively (e.g. winnow 0.7 via cron vs
-# 1.0 via toml); surface them as a warning, not a hard failure.
+# Duplicate versions are unavoidable transitively; surface them as a warning,
+# not a hard failure.
 multiple-versions = "warn"
 wildcards = "deny"
 
