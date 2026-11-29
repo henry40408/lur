@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795956046350,
+  "lastUpdate": 1795956922404,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10745,6 +10745,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1624173,
             "range": "± 9700",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3992e59456e2d74f2fa3abd7ded479588424a92b",
+          "message": "chore(deps): replace chrono and cron with jiff and croner (#266)\n\nchrono and chrono-tz are unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555),\nso move date handling to jiff and cron scheduling to croner, and drop both\ncargo-deny ignores.\n\ncroner is configured to keep lur's cron dialect, and specs it would read\ndifferently fail at load. croner's `std` feature stays off because it keeps\nchrono in Cargo.lock.\n\nCloses #261\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T20:51:35+08:00",
+          "tree_id": "491da2519ed1c5a25453ee1169930934a819278c",
+          "url": "https://github.com/henry40408/lur/commit/3992e59456e2d74f2fa3abd7ded479588424a92b"
+        },
+        "date": 1795956921792,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 286661,
+            "range": "± 9610",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4103,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 375682,
+            "range": "± 3353",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 18417464,
+            "range": "± 216116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2812766,
+            "range": "± 46827",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1693467,
+            "range": "± 15795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1682363,
+            "range": "± 26948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2109797,
+            "range": "± 28276",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1460122,
+            "range": "± 11472",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1856708,
+            "range": "± 64979",
             "unit": "ns/iter"
           }
         ]
