@@ -1,9 +1,12 @@
-//! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry.
+//! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry. What
+//! script SQL is refused lives in `lockdown`.
 //!
 //! ## Design notes
 //!
 //! - **SQLite retry** wraps only lock acquisition and single statements; re-running a
 //!   transaction body was rejected (duplicated side effects).
+
+mod lockdown;
 
 use std::future::Future;
 use std::path::Path;
@@ -115,12 +118,17 @@ pub(crate) async fn open_pool(path: &Path) -> sqlx::Result<SqlitePool> {
         .journal_mode(SqliteJournalMode::Wal);
     let pool = retry_busy(|| {
         let opts = opts.clone();
-        async move { SqlitePoolOptions::new().connect_with(opts).await }
+        async move { restricted_pool_options().connect_with(opts).await }
     })
     .await?;
     retry_busy(|| ensure_kv_schema(&pool)).await?;
     retry_busy(|| purge_expired(&pool, now_ms())).await?;
     Ok(pool)
+}
+
+/// Pool options that restrict every connection, including those opened later.
+fn restricted_pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new().after_connect(|conn, _| Box::pin(lockdown::apply(conn)))
 }
 
 /// Create `lur_kv`, adding `expires_at` to tables that predate TTLs.

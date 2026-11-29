@@ -619,6 +619,21 @@ native to the backend.
 - **SQLite contention** — write transactions use `BEGIN IMMEDIATE`; a 5 s `busy_timeout`
   plus up to 5 jittered attempts on single-statement writes, lock acquisition, and open
   absorb "database is locked".
+- **SQLite refuses some SQL**, in every profile, so that a script stays within the `--db`
+  database:
+  - `ATTACH`, `DETACH` and `VACUUM INTO` a file (plain `VACUUM` works);
+  - the pragmas `temp_store_directory`, `data_store_directory`, `lock_proxy_file`,
+    `soft_heap_limit`, `hard_heap_limit` and `threads`, reading them included, also as
+    `pragma_*` table-valued functions where SQLite has one;
+  - the `fts3_tokenizer` SQL function, which does not exist (`no such function`, or
+    `unknown function` in a column default).
+
+  The first two fail with SQLite's `not authorized` or `authorization denied` error. This also
+  applies to views and triggers already in the database. Connections run in SQLite's
+  [defensive mode](https://sqlite.org/c3ref/c_dbconfig_defensive.html): SQL cannot write the
+  internal tables behind FTS and R-Tree tables, and `PRAGMA writable_schema`,
+  `PRAGMA schema_version = …` and `PRAGMA journal_mode = OFF` have no effect.
+  `VACUUM INTO ''` and `VACUUM temp INTO …` succeed without writing any file you can read.
 - **`db.tx` / `kv.update` can fail** — on Postgres they run at `SERIALIZABLE` and may
   raise a serialization conflict with a stable, locale-independent message containing
   `SQLSTATE 40001`; on SQLite they may raise once busy retries run out. `lur` does
