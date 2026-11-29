@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795958498646,
+  "lastUpdate": 1795963627981,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10913,6 +10913,114 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1206632,
             "range": "± 21523",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2ba9d710381b72313fdfc09175bb9189f9c7011f",
+          "message": "fix(serve): start every run from the load-time globals (#268)\n\nEach request and cron run now starts from the globals app.lua left at\nload. The pool records them after warm-up and restores them at checkout,\nreplacing the per-call environment set on the handler, so every script\nfunction sees the same globals within a run and none of its writes to\nglobals reach the next one.\n\nRestoring and building req retry once after a full GC when they run out\nof memory, so a VM stays usable after a run that left the memory cap full\nof garbage.\n\nlur.validate.str and req.valid_body take string.find and\nlur.json.decode at install instead of reading them from the globals.\n\nBREAKING CHANGE: a global written during a run, including by a function\ndefined at load, no longer persists to later runs on the same VM. Use\nlur.state or lur.kv to share data between runs.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:42:40+08:00",
+          "tree_id": "0e8c5d6b3ac51be2b0ddbd93e1a84bc24f7d1ccd",
+          "url": "https://github.com/henry40408/lur/commit/2ba9d710381b72313fdfc09175bb9189f9c7011f"
+        },
+        "date": 1795963627523,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 386326,
+            "range": "± 15402",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5723,
+            "range": "± 219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 186362,
+            "range": "± 1141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21309344,
+            "range": "± 537013",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3654509,
+            "range": "± 30002",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1882666,
+            "range": "± 18359",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1990023,
+            "range": "± 34861",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2169504,
+            "range": "± 40268",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1231860,
+            "range": "± 14958",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1497387,
+            "range": "± 23033",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11742,
+            "range": "± 208",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12430,
+            "range": "± 123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16893,
+            "range": "± 623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 298981,
+            "range": "± 2819",
             "unit": "ns/iter"
           }
         ]
