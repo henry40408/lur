@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lur::runtime::{Runtime, RuntimeConfig};
 
@@ -497,7 +498,7 @@ assert(#db.query('SELECT x FROM t') == 1, 'the database is usable afterwards')
 }
 
 #[test]
-fn tx_notices_a_rollback_by_a_statement_the_script_cancelled() {
+fn tx_reports_a_cancelled_statement_that_would_have_rolled_it_back() {
     let dir = tempfile::tempdir().unwrap();
     let rt = db_runtime(dir.path().join("test.db"));
     rt.run(
@@ -520,7 +521,7 @@ for _, after in ipairs({
     after(tx)
   end)
   assert(not ok, 'tx must raise')
-  assert(tostring(err):find('rolled the transaction back', 1, true), tostring(err))
+  assert(tostring(err):find('a statement in it was cancelled', 1, true), tostring(err))
   assert(#db.query('SELECT x FROM t') == 0, 'nothing stored')
 end
 ",
@@ -814,4 +815,159 @@ assert_clean('query')
 ",
     )
     .expect("each call starts from a clean connection");
+}
+
+/// A table `t`, statements that never end on their own, and `drop_after(ms, f)`, which
+/// cancels `f` if it is still running after `ms`.
+const CANCELLING: &str = r"
+local db = lur.db
+db.exec('CREATE TABLE t (x INTEGER)')
+local numbers = 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) '
+local endless_read = numbers .. 'SELECT count(*) FROM c'
+local endless_write = numbers .. 'INSERT INTO t SELECT x FROM c WHERE x < 0'
+local function drop_after(ms, f)
+  lur.async.race({ f, function() lur.async.sleep(ms) end })
+end
+local function stored() return db.query('SELECT count(*) AS n FROM t')[1].n end
+";
+
+fn run_cancelling(script: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run_with_timeout(&format!("{CANCELLING}\n{script}"), Duration::from_secs(60))
+        .expect("script passes");
+}
+
+#[test]
+fn cancelled_statements_give_their_connections_back() {
+    run_cancelling(
+        r"
+for _ = 1, 6 do
+  drop_after(20, function() db.exec(endless_read) end)
+  drop_after(20, function() db.query(endless_read) end)
+end
+db.query('SELECT 1')
+",
+    );
+}
+
+#[test]
+fn a_cancelled_write_is_stopped() {
+    run_cancelling(
+        r"
+drop_after(20, function() db.exec(numbers .. 'INSERT INTO t SELECT x FROM c LIMIT 2000000') end)
+db.exec('INSERT INTO t VALUES (0)')
+assert(stored() == 1, 'only the later write is stored: ' .. stored())
+",
+    );
+}
+
+// Too short to be interrupted: it has to be refused when it commits.
+#[test]
+fn a_write_cancelled_while_waiting_for_the_lock_never_commits() {
+    run_cancelling(
+        r"
+db.tx(function()
+  drop_after(50, function() db.exec('INSERT INTO t VALUES (1)') end)
+end)
+lur.async.sleep(500)
+assert(stored() == 0, 'the cancelled write was stored')
+",
+    );
+}
+
+// Short or endless, reading or writing: the outcome must not depend on how far it got.
+#[test]
+fn cancelling_a_statement_in_a_tx_rolls_it_back() {
+    run_cancelling(
+        r"
+local statements = { 'INSERT INTO t VALUES (2)', endless_read, endless_write }
+local afterwards = {
+  function(tx) tx.exec('INSERT INTO t VALUES (3)') end,
+  function() end,
+}
+-- A statement that answers on its first poll wins the race, so nothing was cancelled: retry.
+local function cancel_in_tx(sql, after)
+  while true do
+    db.exec('DELETE FROM t')
+    local cancelled
+    local ok, err = pcall(db.tx, function(tx)
+      tx.exec('INSERT INTO t VALUES (1)')
+      cancelled = lur.async.race({
+        function() tx.exec(sql) return false end,
+        function() return true end,
+      })
+      after(tx)
+    end)
+    if cancelled then return ok, err end
+  end
+end
+for i, sql in ipairs(statements) do
+  for j, after in ipairs(afterwards) do
+    local ok, err = cancel_in_tx(sql, after)
+    local case = i .. '/' .. j .. ': '
+    assert(not ok, case .. 'tx must raise')
+    assert(tostring(err):find('a statement in it was cancelled', 1, true), case .. tostring(err))
+    assert(stored() == 0, case .. 'nothing stored')
+  end
+end
+db.tx(function(tx) tx.exec('INSERT INTO t VALUES (4)') end)
+assert(stored() == 1, 'the database is usable afterwards')
+",
+    );
+}
+
+#[test]
+fn a_cancelled_tx_frees_the_write_lock() {
+    run_cancelling(
+        r"
+for _, work in ipairs({ endless_read, endless_write }) do
+  drop_after(100, function()
+    db.tx(function(tx)
+      tx.exec('INSERT INTO t VALUES (1)')
+      tx.exec(work)
+    end)
+  end)
+  lur.kv.set('k', 'v')
+end
+assert(stored() == 0, 'nothing stored')
+",
+    );
+}
+
+#[test]
+fn a_tx_failing_beside_a_running_statement_rolls_back() {
+    run_cancelling(
+        r"
+local ok, err = pcall(db.tx, function(tx)
+  tx.exec('INSERT INTO t VALUES (1)')
+  lur.async.all({
+    function() tx.query(endless_read) end,
+    function() lur.async.sleep(20) error('stop') end,
+  })
+end)
+assert(not ok and tostring(err):find('stop', 1, true), tostring(err))
+lur.kv.set('k', 'v')
+assert(stored() == 0, 'nothing stored')
+",
+    );
+}
+
+#[test]
+fn a_timed_out_statement_frees_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run("lur.db.exec('CREATE TABLE t (x INTEGER)')")
+        .expect("table is created");
+    let endless_write = "'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                         INSERT INTO t SELECT x FROM c WHERE x < 0'";
+    for script in [
+        format!("lur.db.exec({endless_write})"),
+        format!("lur.db.tx(function(tx) tx.exec({endless_write}) end)"),
+    ] {
+        rt.run_with_timeout(&script, Duration::from_millis(300))
+            .expect_err("the statement never ends");
+        rt.run("lur.kv.set('k', 'v')")
+            .expect("the write lock is free");
+    }
 }

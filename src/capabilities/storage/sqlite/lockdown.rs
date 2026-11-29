@@ -142,7 +142,14 @@ pub(super) async fn is_reusable(conn: &mut SqliteConnection) -> sqlx::Result<boo
     let mut handle = conn.lock_handle().await?;
     let db = handle.as_raw_handle().as_ptr();
     // SAFETY: as in `session`.
-    unsafe { Ok(ffi::sqlite3_get_autocommit(db) != 0 && stored_session(db)?.is_clean()) }
+    let (autocommit, session) =
+        unsafe { (ffi::sqlite3_get_autocommit(db) != 0, stored_session(db)?) };
+    if !autocommit {
+        return Ok(false);
+    }
+    // The worker is idle, so the mark a dropped statement left has done its work.
+    session.reclaim();
+    Ok(session.is_clean())
 }
 
 /// # Safety

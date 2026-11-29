@@ -677,6 +677,13 @@ native to the backend.
   `RAISE(ROLLBACK, …)`, a full disk). Later statements in that `db.tx` then fail, and so does
   `db.tx` even if the callback caught the error:
   `lur.db.tx: SQLite rolled the transaction back after an earlier error (…)`.
+- **On SQLite, a cancelled call commits nothing more**, whether it lost a `lur.async.race` or
+  ran out of time. A statement that has not committed never does, and `lur` interrupts one
+  that is working through rows. A statement that had already committed keeps its effect. A
+  cancelled `db.tx` or `kv.update` rolls back. Cancelling a `tx.exec` or `tx.query` that is
+  under way rolls the whole transaction back, even if the callback carries on: later
+  statements fail, and so does `db.tx`, with
+  `lur.db.tx: transaction rolled back because a statement in it was cancelled`.
 - **A failed statement aborts a Postgres transaction**, even when the callback catches the
   error with `pcall`: later statements fail too, and if the callback still returns, `db.tx`
   raises `lur.db.tx: transaction was aborted by an earlier error and rolled back (…)`. Both

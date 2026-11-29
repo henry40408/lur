@@ -739,6 +739,24 @@ end, { foreign_keys = false })
 assert(#lur.db.query("SELECT author FROM book") == 1)
 ```
 
+On SQLite, a cancelled call commits nothing more, and `lur` interrupts a statement that is
+working through rows. So a time limit also stops a runaway write from holding the database.
+Cancelling a statement inside a `db.tx` rolls the whole transaction back.
+
+```lua
+lur.db.exec("CREATE TABLE ticks (i INTEGER)")
+local endless = [[WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
+  INSERT INTO ticks SELECT i FROM n]]
+local result = lur.async.race({
+  function() return lur.db.exec(endless) end,
+  function() lur.async.sleep(50); return "too slow" end,
+})
+assert(result == "too slow")
+-- The write lock is free again, and nothing of the endless write was stored.
+lur.db.exec("INSERT INTO ticks VALUES (0)")
+assert(#lur.db.query("SELECT i FROM ticks") == 1)
+```
+
 ### lur.kv
 
 Key/value store on the `--db` backend; string keys, raw-byte values.

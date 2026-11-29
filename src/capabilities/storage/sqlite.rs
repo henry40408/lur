@@ -1,14 +1,17 @@
 //! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry. What
-//! script SQL is refused lives in `lockdown`, the transactions `lur` runs in `transaction`.
+//! script SQL is refused lives in `lockdown`, the transactions `lur` runs in `transaction`,
+//! stopping the statements of dropped calls in `cancel`.
 //!
 //! ## Design notes
 //!
 //! - **SQLite retry** wraps only lock acquisition and single statements; re-running a
 //!   transaction body was rejected (duplicated side effects).
 //! - **A rolled-back transaction is detected, not prevented**: conflict clauses, `RAISE` and a
-//!   full disk end it from inside SQLite. `db.tx` asks only after a failed or cancelled
-//!   statement, to spare the success path a round trip to the connection's worker thread.
+//!   full disk end it from inside SQLite. `db.tx` asks only after a failed statement, to spare
+//!   the success path a round trip to the connection's worker thread. A cancelled statement
+//!   ends it without asking (see `cancel`).
 
+mod cancel;
 mod lockdown;
 mod session;
 mod transaction;
@@ -136,8 +139,16 @@ pub(crate) async fn open_pool(path: &Path) -> sqlx::Result<SqlitePool> {
 /// one that a call has left changed.
 fn restricted_pool_options() -> SqlitePoolOptions {
     SqlitePoolOptions::new()
-        .after_connect(|conn, _| Box::pin(lockdown::apply(conn)))
+        .after_connect(|conn, _| Box::pin(prepare_connection(conn)))
         .after_release(|conn, _| Box::pin(lockdown::is_reusable(conn)))
+        // Calls begin with a round trip of their own, asking for the session, so a ping would
+        // only add cost. One on a dead connection fails rather than getting a replacement.
+        .test_before_acquire(false)
+}
+
+async fn prepare_connection(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    lockdown::apply(conn).await?;
+    cancel::install(conn).await
 }
 
 /// Create `lur_kv`, adding `expires_at` to tables that predate TTLs.
@@ -171,6 +182,8 @@ async fn ensure_kv_schema(pool: &SqlitePool) -> sqlx::Result<()> {
 }
 
 async fn purge_expired(pool: &SqlitePool, now: i64) -> sqlx::Result<()> {
+    // Straight on the pool, so that once sent, `lur`'s own sweep finishes even if the write
+    // that started it is cancelled.
     sqlx::query("DELETE FROM lur_kv WHERE expires_at IS NOT NULL AND expires_at <= ?")
         .bind(now)
         .execute(pool)
@@ -267,10 +280,9 @@ impl SqliteBackend {
         // Validate binds once (non-retryable), then retry the execute.
         let _ = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?;
         let res = retry_busy(|| async {
-            bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)
-                .expect("params validated before retry loop")
-                .execute(&self.pool)
-                .await
+            let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)
+                .expect("params validated before retry loop");
+            cancel::execute(&self.pool, query).await
         })
         .await
         .map_err(|e| Error::runtime(format!("lur.db.exec: {e}")))?;
@@ -286,8 +298,8 @@ impl SqliteBackend {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<Table> {
-        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
-            .fetch_all(&self.pool)
+        let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?;
+        let rows = cancel::fetch_all(&self.pool, query)
             .await
             .map_err(|e| Error::runtime(format!("lur.db.query: {e}")))?;
         let out = lua.create_table()?;
@@ -308,14 +320,14 @@ impl SqliteBackend {
     }
 
     pub(crate) async fn kv_get(&self, lua: &Lua, key: String) -> mlua::Result<Value> {
-        let row = sqlx::query(
+        let select = sqlx::query(
             "SELECT value FROM lur_kv WHERE key = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
         )
         .bind(key)
-        .bind(now_ms())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Error::runtime(format!("lur.kv.get: {e}")))?;
+        .bind(now_ms());
+        let row = cancel::fetch_optional(&self.pool, select)
+            .await
+            .map_err(|e| Error::runtime(format!("lur.kv.get: {e}")))?;
         match row {
             None => Ok(Value::Nil),
             Some(r) => match value_to_bytes(&r)? {
@@ -340,11 +352,12 @@ impl SqliteBackend {
         ttl_ms: Option<i64>,
     ) -> mlua::Result<()> {
         let expires_at = expiry_at(now_ms(), ttl_ms);
-        sqlx::query("INSERT OR REPLACE INTO lur_kv (key, value, expires_at) VALUES (?, ?, ?)")
-            .bind(key)
-            .bind(value)
-            .bind(expires_at)
-            .execute(&self.pool)
+        let upsert =
+            sqlx::query("INSERT OR REPLACE INTO lur_kv (key, value, expires_at) VALUES (?, ?, ?)")
+                .bind(key)
+                .bind(value)
+                .bind(expires_at);
+        cancel::execute(&self.pool, upsert)
             .await
             .map_err(|e| Error::runtime(format!("lur.kv.set: {e}")))?;
         self.maybe_purge().await;
@@ -352,9 +365,8 @@ impl SqliteBackend {
     }
 
     pub(crate) async fn kv_delete(&self, key: String) -> mlua::Result<()> {
-        sqlx::query("DELETE FROM lur_kv WHERE key = ?")
-            .bind(key)
-            .execute(&self.pool)
+        let delete = sqlx::query("DELETE FROM lur_kv WHERE key = ?").bind(key);
+        cancel::execute(&self.pool, delete)
             .await
             .map_err(|e| Error::runtime(format!("lur.kv.delete: {e}")))?;
         Ok(())
@@ -371,7 +383,7 @@ impl SqliteBackend {
         let now = now_ms();
         let expires_at = expiry_at(now, ttl_ms);
         let res = retry_busy(|| async {
-            sqlx::query(
+            let insert = sqlx::query(
                 "INSERT INTO lur_kv (key, value, expires_at) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(key) DO UPDATE SET \
                    value = excluded.value, expires_at = excluded.expires_at \
@@ -380,9 +392,8 @@ impl SqliteBackend {
             .bind(key)
             .bind(value)
             .bind(expires_at)
-            .bind(now)
-            .execute(&self.pool)
-            .await
+            .bind(now);
+            cancel::execute(&self.pool, insert).await
         })
         .await
         .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
@@ -425,15 +436,15 @@ impl SqliteBackend {
 
     /// `cas(key, nil, nil)`: true when the key is absent or expired.
     async fn cas_expect_absent(&self, key: String, now: i64) -> mlua::Result<bool> {
-        let r = sqlx::query(
+        let select = sqlx::query(
             "SELECT 1 FROM lur_kv WHERE key = ?1 \
              AND (expires_at IS NULL OR expires_at > ?2)",
         )
         .bind(key)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Error::runtime(format!("lur.kv.cas: {e}")))?;
+        .bind(now);
+        let r = cancel::fetch_optional(&self.pool, select)
+            .await
+            .map_err(|e| Error::runtime(format!("lur.kv.cas: {e}")))?;
         Ok(r.is_none())
     }
 
@@ -447,7 +458,7 @@ impl SqliteBackend {
     ) -> mlua::Result<bool> {
         let (expected, new) = swap;
         let res = retry_busy(|| async {
-            sqlx::query(
+            let update = sqlx::query(
                 "UPDATE lur_kv SET value = ?1, expires_at = COALESCE(?2, expires_at) \
                  WHERE key = ?3 AND value = ?4 \
                  AND (expires_at IS NULL OR expires_at > ?5)",
@@ -456,9 +467,8 @@ impl SqliteBackend {
             .bind(expires_at)
             .bind(key.to_owned())
             .bind(expected.clone())
-            .bind(now)
-            .execute(&self.pool)
-            .await
+            .bind(now);
+            cancel::execute(&self.pool, update).await
         })
         .await
         .map_err(|e| Error::runtime(format!("lur.kv.cas: {e}")))?;
@@ -468,15 +478,14 @@ impl SqliteBackend {
     /// `cas(key, expected, nil)`: delete the row when it still holds `expected`.
     async fn cas_delete(&self, key: &str, expected: Vec<u8>, now: i64) -> mlua::Result<bool> {
         let res = retry_busy(|| async {
-            sqlx::query(
+            let delete = sqlx::query(
                 "DELETE FROM lur_kv WHERE key = ?1 AND value = ?2 \
                  AND (expires_at IS NULL OR expires_at > ?3)",
             )
             .bind(key.to_owned())
             .bind(expected.clone())
-            .bind(now)
-            .execute(&self.pool)
-            .await
+            .bind(now);
+            cancel::execute(&self.pool, delete).await
         })
         .await
         .map_err(|e| Error::runtime(format!("lur.kv.cas: {e}")))?;
@@ -497,7 +506,7 @@ impl SqliteBackend {
         let expires_at = expiry_at(now, ttl.map(|t| t.ms));
         let renew = i64::from(ttl.is_some_and(|t| t.renew));
         let row = retry_busy(|| async {
-            sqlx::query(
+            let upsert = sqlx::query(
                 "INSERT INTO lur_kv (key, value, expires_at) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(key) DO UPDATE SET \
                    value = CASE WHEN lur_kv.expires_at IS NOT NULL AND lur_kv.expires_at <= ?4 \
@@ -516,9 +525,8 @@ impl SqliteBackend {
             .bind(delta)
             .bind(expires_at)
             .bind(now)
-            .bind(renew)
-            .fetch_optional(&self.pool)
-            .await
+            .bind(renew);
+            cancel::fetch_optional(&self.pool, upsert).await
         })
         .await
         .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
@@ -530,15 +538,14 @@ impl SqliteBackend {
     pub(crate) async fn kv_expire(&self, key: String, ttl_ms: i64) -> mlua::Result<bool> {
         let now = now_ms();
         let res = retry_busy(|| async {
-            sqlx::query(
+            let update = sqlx::query(
                 "UPDATE lur_kv SET expires_at = ?1 WHERE key = ?2 \
                  AND (expires_at IS NULL OR expires_at > ?3)",
             )
             .bind(now.saturating_add(ttl_ms))
             .bind(key.clone())
-            .bind(now)
-            .execute(&self.pool)
-            .await
+            .bind(now);
+            cancel::execute(&self.pool, update).await
         })
         .await
         .map_err(|e| Error::runtime(format!("lur.kv.expire: {e}")))?;
@@ -547,15 +554,15 @@ impl SqliteBackend {
 
     pub(crate) async fn kv_ttl(&self, key: String) -> mlua::Result<Option<Option<i64>>> {
         let now = now_ms();
-        let row = sqlx::query(
+        let select = sqlx::query(
             "SELECT expires_at FROM lur_kv WHERE key = ?1 \
              AND (expires_at IS NULL OR expires_at > ?2)",
         )
         .bind(key)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Error::runtime(format!("lur.kv.ttl: {e}")))?;
+        .bind(now);
+        let row = cancel::fetch_optional(&self.pool, select)
+            .await
+            .map_err(|e| Error::runtime(format!("lur.kv.ttl: {e}")))?;
         row.map(|r| {
             r.try_get::<Option<i64>, usize>(0)
                 .map(|exp| exp.map(|e| e - now))
@@ -681,21 +688,21 @@ enum Slot {
         /// cancelled that one, so how it ended was never seen.
         unseen: bool,
     },
-    /// `SQLite` rolled back by itself, after what is described here.
+    /// Ended before the script ended it; holds why.
     RolledBack(String),
     Finished,
 }
 
 impl Slot {
     /// The connection for the next statement, while the transaction is still open.
-    async fn start_statement(&mut self) -> mlua::Result<&mut SqliteConnection> {
-        self.check_unseen().await;
+    fn start_statement(&mut self) -> mlua::Result<&mut PinnedTransaction> {
+        self.drop_if_cancelled();
         match self {
             Slot::Open { tx, unseen } => {
                 *unseen = true;
                 Ok(tx)
             }
-            Slot::RolledBack(cause) => Err(rolled_back(cause)),
+            Slot::RolledBack(why) => Err(rolled_back(why)),
             Slot::Finished => Err(Error::runtime("lur.db.tx: transaction already finished")),
         }
     }
@@ -721,9 +728,12 @@ impl Slot {
         }
     }
 
-    async fn check_unseen(&mut self) {
+    /// Whether a cancelled statement took effect depends on timing, so nothing of its
+    /// transaction is kept: dropping it stops the statement and rolls back.
+    fn drop_if_cancelled(&mut self) {
         if matches!(self, Slot::Open { unseen: true, .. }) {
-            self.confirm_open("a call the script cancelled").await;
+            let why = "transaction rolled back because a statement in it was cancelled";
+            *self = Slot::RolledBack(why.to_owned());
         }
     }
 
@@ -737,17 +747,16 @@ impl Slot {
             *unseen = false;
             return;
         }
-        let ended = std::mem::replace(self, Slot::RolledBack(cause.to_owned()));
+        let why = format!("SQLite rolled the transaction back after an earlier error ({cause})");
+        let ended = std::mem::replace(self, Slot::RolledBack(why));
         if let Slot::Open { tx, .. } = ended {
             tx.leave();
         }
     }
 }
 
-fn rolled_back(cause: &str) -> Error {
-    Error::runtime(format!(
-        "lur.db.tx: SQLite rolled the transaction back after an earlier error ({cause})"
-    ))
+fn rolled_back(why: &str) -> Error {
+    Error::runtime(format!("lur.db.tx: {why}"))
 }
 
 /// Commit, unless the transaction ran without foreign keys and left one broken.
@@ -783,8 +792,9 @@ impl SqliteTransaction {
     ) -> mlua::Result<super::ExecResult> {
         let mut slot = self.slot.lock().await;
         let query = tx_query(&sql, &params)?;
-        let conn = slot.start_statement().await?;
-        let outcome = query.execute(conn).await;
+        let tx = slot.start_statement()?;
+        let session = tx.session();
+        let outcome = session.watch(query.execute(&mut **tx)).await;
         let res = slot.end_statement("lur.db.tx exec", outcome).await?;
         Ok(super::ExecResult {
             rows_affected: res.rows_affected(),
@@ -800,8 +810,9 @@ impl SqliteTransaction {
     ) -> mlua::Result<Table> {
         let mut slot = self.slot.lock().await;
         let query = tx_query(&sql, &params)?;
-        let conn = slot.start_statement().await?;
-        let outcome = query.fetch_all(conn).await;
+        let tx = slot.start_statement()?;
+        let session = tx.session();
+        let outcome = session.watch(query.fetch_all(&mut **tx)).await;
         let rows = slot.end_statement("lur.db.tx query", outcome).await?;
         let out = lua.create_table()?;
         for (i, row) in rows.iter().enumerate() {
@@ -812,10 +823,10 @@ impl SqliteTransaction {
 
     pub(crate) async fn commit(&self) -> mlua::Result<()> {
         let mut slot = self.slot.lock().await;
-        slot.check_unseen().await;
+        slot.drop_if_cancelled();
         match std::mem::replace(&mut *slot, Slot::Finished) {
             Slot::Open { tx, .. } => commit_checked(tx).await,
-            Slot::RolledBack(cause) => Err(rolled_back(&cause)),
+            Slot::RolledBack(why) => Err(rolled_back(&why)),
             Slot::Finished => Ok(()),
         }
     }

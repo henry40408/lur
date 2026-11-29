@@ -359,6 +359,16 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - **Invariant: a changed connection is not reused.** The pool's `after_release`
   (`lockdown::is_reusable`) closes a connection that is mid-transaction, or on which script
   SQL used a settings pragma or created something in `temp`.
+- **Invariant: a cancelled call's statement commits nothing** (`storage/sqlite/cancel.rs`).
+  Dropping a query future leaves the connection's worker thread running the statement, so
+  dropping it marks the connection abandoned: a progress handler then interrupts a statement
+  between its instructions, and a commit hook refuses to commit. Autocommit statements go through
+  `cancel::execute`/`fetch_all`/`fetch_optional`, a script's statements in `db.tx` through
+  `Session::watch`, and an unended `PinnedTransaction` abandons its connection when dropped. A
+  statement run straight on the pool escapes this, as the expired-key sweep does on purpose.
+  `lockdown::is_reusable` takes the mark back once the worker has finished, and keeps the
+  connection if nothing else is left on it. The pool's ping before each use is off, since
+  asking a connection for its session is already a round trip.
 - **Invariant: a transaction that leaves foreign keys unchecked checks them before commit.**
   `db.tx(fn, { foreign_keys = false })` turns `foreign_keys` off before `BEGIN IMMEDIATE`, the
   only time SQLite takes the change, marking the connection changed so that it is closed.
@@ -368,9 +378,10 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   create-copy-drop-rename rebuild. The check covers the whole database, so its cost grows with
   the data and an older violation also stops the commit.
 - **Rolled-back transactions.** Some errors make SQLite roll back by itself, and statements
-  after that would commit one by one. After a failed statement, and before the next one when
-  the script cancelled a call (`lur.async.race`/`all`), `SqliteTransaction` asks whether the
-  transaction is still open; if not, it refuses all further work.
+  after that would commit one by one. After a failed statement, `SqliteTransaction` asks
+  whether the transaction is still open; if not, it refuses all further work. After a
+  cancelled one (`lur.async.race`/`all`) it drops the transaction without asking: whether the
+  statement took effect depends on timing.
 
 ### Postgres (`storage/postgres.rs`)
 
@@ -402,9 +413,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 `storage/sqlite/transaction.rs`) or `BEGIN ISOLATION LEVEL SERIALIZABLE` on Postgres
 (`sqlx::Transaction` via `Pool::begin_with`). If the wall-clock timeout drops the future
 mid-body, the connection is never reused mid-transaction (on Postgres it would sit
-idle-in-transaction holding locks): the SQLite pool closes it, which rolls back, and dropping
-the Postgres `Transaction` queues a ROLLBACK. Explicit commit/rollback consumes the
-transaction.
+idle-in-transaction holding locks): the SQLite pool stops what it is running and closes it,
+which rolls back, and dropping the Postgres `Transaction` queues a ROLLBACK. Explicit
+commit/rollback consumes the transaction.
 
 **Rationale.**
 
