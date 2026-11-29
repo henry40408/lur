@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795969117420,
+  "lastUpdate": 1795972341845,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11129,6 +11129,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 240647,
             "range": "± 790",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9a8fd92c7ce44cd91b4e4ff7a9f8b06a385083dc",
+          "message": "feat(db): add a foreign_keys option to db.tx (#270)\n\ndb.tx(fn, { foreign_keys = false }) turns foreign key checks and actions\noff for one SQLite transaction, so a referenced table can be rebuilt\natomically. PRAGMA foreign_key_check runs before the commit, any\nviolation rolls the transaction back, and the connection is closed\nafterwards. Postgres raises when the option is given.\n\nBREAKING CHANGE: setting PRAGMA foreign_keys inside db.tx is refused\ninstead of being ignored, and db.tx reads its second argument, raising on\na non-table or an unknown key.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-11-30T01:08:08+08:00",
+          "tree_id": "20dadfc4c21b7088f91ca8bed62e1ff2556e0803",
+          "url": "https://github.com/henry40408/lur/commit/9a8fd92c7ce44cd91b4e4ff7a9f8b06a385083dc"
+        },
+        "date": 1795972341359,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 275907,
+            "range": "± 11940",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4096,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 146596,
+            "range": "± 4187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15476417,
+            "range": "± 238455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2626528,
+            "range": "± 19013",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1504064,
+            "range": "± 16298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1583911,
+            "range": "± 32337",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2131214,
+            "range": "± 37377",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1052655,
+            "range": "± 27185",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1277131,
+            "range": "± 23442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8891,
+            "range": "± 214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9334,
+            "range": "± 180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12454,
+            "range": "± 187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 246005,
+            "range": "± 4247",
             "unit": "ns/iter"
           }
         ]
