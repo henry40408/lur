@@ -449,3 +449,164 @@ fn kv_update_guard_does_not_reject_concurrent_siblings() {
     )
     .expect("concurrent kv.update + sibling kv.get must all succeed");
 }
+
+#[test]
+fn tx_fails_after_sqlite_rolls_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        r"
+local db = lur.db
+db.exec('CREATE TABLE t (x INTEGER)')
+db.exec('CREATE TABLE u (x INTEGER UNIQUE)')
+db.exec('INSERT INTO u VALUES (1)')
+db.exec([[CREATE TRIGGER no_negative BEFORE INSERT ON t WHEN new.x < 0
+          BEGIN SELECT RAISE(ROLLBACK, 'negative'); END]])
+
+local failing = {
+  function(tx) tx.query('INSERT OR ROLLBACK INTO u VALUES (1) RETURNING x') end,
+  function(tx) tx.exec('INSERT OR ROLLBACK INTO u VALUES (1)') end,
+  function(tx) tx.exec('INSERT INTO t VALUES (-1)') end,
+}
+local afterwards = {
+  function(tx) tx.exec('INSERT INTO t VALUES (2)') end,
+  function(tx) tx.query('INSERT INTO t VALUES (2) RETURNING x') end,
+  function(tx) pcall(tx.exec, 'INSERT INTO t VALUES (2)') end,
+  function() end,
+}
+for i, fail in ipairs(failing) do
+  for j, after in ipairs(afterwards) do
+    local ok, err = pcall(db.tx, function(tx)
+      tx.exec('INSERT INTO t VALUES (1)')
+      assert(not pcall(fail, tx))
+      after(tx)
+    end)
+    local case = i .. '/' .. j .. ': '
+    assert(not ok, case .. 'tx must raise')
+    assert(tostring(err):find('rolled the transaction back', 1, true), case .. tostring(err))
+    assert(#db.query('SELECT x FROM t') == 0, case .. 'nothing stored')
+  end
+end
+
+db.tx(function(tx) tx.exec('INSERT INTO t VALUES (3)') end)
+db.exec('VACUUM')
+assert(#db.query('SELECT x FROM t') == 1, 'the database is usable afterwards')
+",
+    )
+    .expect("a lost transaction is reported");
+}
+
+#[test]
+fn tx_notices_a_rollback_by_a_statement_the_script_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        r"
+local db = lur.db
+db.exec('CREATE TABLE t (x INTEGER)')
+db.exec('CREATE TABLE u (x INTEGER UNIQUE)')
+db.exec('INSERT INTO u VALUES (1)')
+-- Slow, then rolls back on the duplicate it inserts last.
+local slow = [[INSERT OR ROLLBACK INTO u
+  WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+  SELECT i FROM n UNION ALL SELECT 1]]
+for _, after in ipairs({
+  function(tx) tx.exec('INSERT INTO t VALUES (2)') end,
+  function() end,
+}) do
+  local ok, err = pcall(db.tx, function(tx)
+    tx.exec('INSERT INTO t VALUES (1)')
+    lur.async.race({ function() tx.exec(slow) end, function() end })
+    after(tx)
+  end)
+  assert(not ok, 'tx must raise')
+  assert(tostring(err):find('rolled the transaction back', 1, true), tostring(err))
+  assert(#db.query('SELECT x FROM t') == 0, 'nothing stored')
+end
+",
+    )
+    .expect("a lost transaction is reported");
+}
+
+#[test]
+fn tx_keeps_going_after_an_error_that_leaves_it_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        "lur.db.exec('CREATE TABLE u (x INTEGER UNIQUE)')\n\
+         lur.db.tx(function(tx)\n\
+           tx.exec('INSERT INTO u VALUES (1)')\n\
+           assert(not pcall(tx.exec, 'INSERT INTO u VALUES (1)'))\n\
+           assert(not pcall(tx.query, 'SELECT * FROM missing'))\n\
+           tx.exec('INSERT INTO u VALUES (2)')\n\
+         end)\n\
+         assert(#lur.db.query('SELECT x FROM u') == 2)",
+    )
+    .expect("the transaction commits");
+}
+
+// The way README gives to rebuild a table that foreign keys reference.
+#[test]
+fn a_referenced_table_can_be_rebuilt_in_one_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        r"
+local db = lur.db
+db.exec('CREATE TABLE parent (id INTEGER PRIMARY KEY)')
+db.exec('CREATE TABLE child (parent_id INTEGER REFERENCES parent (id))')
+db.exec('INSERT INTO parent VALUES (1)')
+db.exec('INSERT INTO child VALUES (1)')
+db.exec([[
+  PRAGMA foreign_keys = OFF;
+  CREATE TABLE rebuilt (id INTEGER PRIMARY KEY, name TEXT);
+  INSERT INTO rebuilt (id) SELECT id FROM parent;
+  DROP TABLE parent;
+  ALTER TABLE rebuilt RENAME TO parent;
+]])
+assert(#db.query('PRAGMA foreign_key_check') == 0)
+assert(db.query('PRAGMA foreign_keys')[1].foreign_keys == 1, 'enforced again')
+assert(db.query('SELECT name FROM parent WHERE id = 1')[1] ~= nil)
+",
+    )
+    .expect("the table is rebuilt");
+}
+
+#[test]
+fn connection_settings_and_temporary_objects_do_not_outlive_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        r"
+local db = lur.db
+db.exec('CREATE TABLE t (x INTEGER)')
+local function leave(run)
+  run('CREATE TEMP TABLE scratch (x)')
+  run('CREATE TEMP VIEW scratch_view AS SELECT 1')
+  run('CREATE TABLE temp.qualified (x)')
+  run('CREATE TEMP TRIGGER scratch_trigger AFTER INSERT ON main.t BEGIN SELECT 1; END')
+  run('PRAGMA query_only = 1')
+end
+local function assert_clean(where)
+  for _ = 1, 30 do
+    local left = db.query('SELECT count(*) AS n FROM temp.sqlite_master')[1].n
+    assert(left == 0, where .. ': temporary objects left: ' .. left)
+    assert(db.query('PRAGMA query_only')[1].query_only == 0, where .. ': query_only left on')
+    db.exec('INSERT INTO t VALUES (1)')
+  end
+end
+db.tx(function(tx) leave(tx.exec) end)
+assert_clean('tx')
+pcall(db.tx, function(tx)
+  leave(tx.exec)
+  error('stop')
+end)
+assert_clean('failed tx')
+db.exec('CREATE TEMP TABLE scratch (x)')
+assert_clean('exec')
+db.query('PRAGMA query_only = 1')
+assert_clean('query')
+",
+    )
+    .expect("each call starts from a clean connection");
+}

@@ -265,23 +265,47 @@ fn pg_tx_raises_when_a_caught_error_aborted_it() {
 }
 
 #[test]
-fn pg_tx_raises_when_the_callback_ends_it_after_a_caught_error() {
+fn pg_transaction_statements_are_refused() {
     let Some(rt) = pg_runtime() else { return };
-    let t = unique("pg_ended");
+    let t = unique("pg_refused");
     rt.run(&format!(
-        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
-         lur.db.exec('CREATE TABLE {t} (x BIGINT)')\n\
-         local ok, err = pcall(lur.db.tx, function(tx)\n\
-           tx.exec('INSERT INTO {t} VALUES (1)')\n\
-           assert(not pcall(tx.exec, 'SELECT * FROM {t}_missing'))\n\
-           tx.exec('COMMIT')\n\
-         end)\n\
-         assert(not ok, 'tx must raise')\n\
-         assert(tostring(err):find('lur.db.tx: the callback ended the transaction', 1, true), tostring(err))\n\
-         assert(#lur.db.query('SELECT x FROM {t}') == 0, 'nothing stored')\n\
-         lur.db.exec('DROP TABLE {t}')"
+        r#"
+lur.db.exec('DROP TABLE IF EXISTS {t}')
+lur.db.exec('CREATE TABLE {t} (x BIGINT)')
+local statements = {{
+  'BEGIN', 'begin isolation level serializable', 'START TRANSACTION', 'COMMIT', 'End', 'ABORT',
+  'ROLLBACK', 'COMMIT AND CHAIN', "PREPARE TRANSACTION 'x'", "COMMIT PREPARED 'x'", ';COMMIT',
+  '  -- note\n /* outer /* inner */ still outer */ commit',
+}}
+local function refused(run, sql)
+  local ok, err = pcall(run, sql)
+  assert(not ok, 'must fail: ' .. sql)
+  err = tostring(err)
+  assert(err:find('transaction statements are not allowed', 1, true), sql .. ': ' .. err)
+end
+for _, sql in ipairs(statements) do
+  refused(lur.db.exec, sql)
+  refused(lur.db.query, sql)
+end
+lur.db.tx(function(tx)
+  tx.exec('INSERT INTO {t} VALUES (1)')
+  for _, sql in ipairs(statements) do
+    refused(tx.exec, sql)
+    refused(tx.query, sql)
+  end
+  tx.exec('SAVEPOINT s')
+  tx.exec('INSERT INTO {t} VALUES (2)')
+  tx.exec('ROLLBACK WORK TO s')
+  tx.exec('RELEASE s')
+end)
+assert(#lur.db.query('SELECT x FROM {t}') == 1, 'the transaction stayed open')
+-- One call carries one statement, so only the first keyword needs a look.
+local ok, err = pcall(lur.db.exec, 'SELECT 1; COMMIT')
+assert(not ok and tostring(err):find('multiple commands', 1, true), tostring(err))
+lur.db.exec('DROP TABLE {t}')
+"#
     ))
-    .expect("an ended transaction is reported");
+    .expect("transaction statements are refused");
 }
 
 /// A retry loop matching the stable 40001 message must still see it.
@@ -298,6 +322,25 @@ fn pg_tx_keeps_the_40001_message_when_the_callback_caught_it() {
         .unwrap_err()
         .to_string();
     assert!(err.contains(SERIALIZATION_FAILURE_TAIL), "{err}");
+}
+
+/// The same when a later statement, not the commit, is what raises.
+#[test]
+fn pg_statement_in_an_aborted_tx_names_the_cause() {
+    let Some(rt) = pg_runtime() else { return };
+    for run in ["tx.exec", "tx.query"] {
+        let err = rt
+            .run(&format!(
+                "lur.db.tx(function(tx)\n\
+                   pcall(tx.exec, [[DO $$ BEGIN RAISE SQLSTATE '40001'; END $$]])\n\
+                   pcall(tx.exec, 'SELECT 1')\n\
+                   {run}('SELECT 1')\n\
+                 end)"
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(SERIALIZATION_FAILURE_TAIL), "{run}: {err}");
+    }
 }
 
 #[test]

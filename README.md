@@ -648,15 +648,34 @@ native to the backend.
   internal tables behind FTS and R-Tree tables, and `PRAGMA writable_schema`,
   `PRAGMA schema_version = …` and `PRAGMA journal_mode = OFF` have no effect.
   `VACUUM INTO ''` and `VACUUM temp INTO …` succeed without writing any file you can read.
+- **Only `db.tx` begins and ends transactions.** `BEGIN`, `COMMIT`, `END` and `ROLLBACK` are
+  refused, in `db.tx` too; so are `START TRANSACTION`, `ABORT`, `PREPARE TRANSACTION` and
+  `COMMIT`/`ROLLBACK PREPARED` on Postgres. SQLite fails them with `not authorized` (in text
+  holding several statements, those before it have already run); Postgres raises
+  `lur.db: transaction statements are not allowed; use lur.db.tx`. `SAVEPOINT`, `RELEASE` and
+  `ROLLBACK TO` work inside `db.tx` only.
+- **A SQLite connection's state lasts one call.** Temporary tables, views, indexes and
+  triggers, and `PRAGMA` settings held by the connection (`foreign_keys`, `query_only`, …),
+  last until the `exec`/`query` call that made them returns, or until the end of the `db.tx`
+  they were made in. To use them, do so in one `db.tx`. `lur` then closes that connection and
+  opens another when one is next needed, which takes about a millisecond. Reading a pragma,
+  and setting `user_version` or `application_id` (both stored in the database file), do not
+  cost the connection.
+- **`PRAGMA foreign_keys` has no effect inside a transaction**, so `db.tx` cannot rebuild a
+  table that foreign keys reference. One `db.exec` holding `PRAGMA foreign_keys = OFF` and the
+  statements that rebuild the table can, but it is not atomic: if a statement fails, those
+  before it stay done. Check the result with `db.query("PRAGMA foreign_key_check")`.
+- **SQLite can roll a transaction back by itself** (`INSERT OR ROLLBACK`, a trigger's
+  `RAISE(ROLLBACK, …)`, a full disk). Later statements in that `db.tx` then fail, and so does
+  `db.tx` even if the callback caught the error:
+  `lur.db.tx: SQLite rolled the transaction back after an earlier error (…)`.
 - **A failed statement aborts a Postgres transaction**, even when the callback catches the
   error with `pcall`: later statements fail too, and if the callback still returns, `db.tx`
-  raises `lur.db.tx: transaction was aborted by an earlier error and rolled back (…)`, with
-  the message of the statement that aborted it in the parentheses (so a caught
+  raises `lur.db.tx: transaction was aborted by an earlier error and rolled back (…)`. Both
+  errors carry the message of the statement that aborted it in the parentheses (so a caught
   serialization conflict still reads `SQLSTATE 40001`). To carry on after an error, run
   `tx.exec("SAVEPOINT s")` before the statement and `tx.exec("ROLLBACK TO SAVEPOINT s")`
-  after it fails. `db.tx` also raises if a statement failed and the callback's own
-  `COMMIT` or `ROLLBACK` left no transaction to commit
-  (`lur.db.tx: the callback ended the transaction itself, …`).
+  after it fails.
 - **`db.tx` / `kv.update` can fail** — on Postgres they run at `SERIALIZABLE` and may
   raise a serialization conflict with a stable, locale-independent message containing
   `SQLSTATE 40001`; on SQLite they may raise once busy retries run out. `lur` does
