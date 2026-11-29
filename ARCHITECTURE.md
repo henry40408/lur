@@ -338,6 +338,12 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   columns raise a cast-to-text error), and `lur_kv(key TEXT PRIMARY KEY, kind SMALLINT,
   bytes BYTEA, num BIGINT, expires_at BIGINT)` — `kind = 0` opaque bytes, `kind = 1` integer
   counter in `num`.
+- **Invariant: script SQL goes through `script_query`**, which puts the parameter types into
+  the statement cache key. `sqlx` keys that cache by SQL text alone, so a plain
+  `sqlx::query` would send a later call's bytes under the first call's types.
+- **Aborted transactions:** Postgres answers `COMMIT` of an aborted transaction with a silent
+  rollback. After a failed statement, `db.tx` runs a probe first and raises if the server
+  refuses it; a transaction recovered through a savepoint commits.
 - **Isolation:** single statements run at `READ COMMITTED` (atomic, no retry). `db.tx` and
   `kv.update` use `SERIALIZABLE` on a pinned connection; conflicts abort with SQLSTATE
   `40001`, surfaced with a stable, locale-independent message (`map_pg_error`) rather than

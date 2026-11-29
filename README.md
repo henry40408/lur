@@ -617,6 +617,11 @@ native to the backend.
 | `tx(fn)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
 - Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
+- **Postgres parameter types** — each call sends a value as the type it has in Lua: whole
+  numbers as `int8`, other numbers as `float8`, booleans as `bool`, strings as `text`
+  (`bytea` if not valid UTF-8), and `nil`/`lur.null` as `text`. Postgres converts or
+  rejects it like any typed parameter, so cast where the target needs another type, e.g.
+  `$1::jsonb`, or `$1::bigint` for a `nil` bound to an integer column.
 - **`last_insert_id` is SQLite-only** — always `0` on Postgres; use
   `INSERT … RETURNING id` via `db.query`.
 - **Postgres row types** — only `int2`/`int4`/`int8` (integer), `float4`/`float8`
@@ -643,6 +648,15 @@ native to the backend.
   internal tables behind FTS and R-Tree tables, and `PRAGMA writable_schema`,
   `PRAGMA schema_version = …` and `PRAGMA journal_mode = OFF` have no effect.
   `VACUUM INTO ''` and `VACUUM temp INTO …` succeed without writing any file you can read.
+- **A failed statement aborts a Postgres transaction**, even when the callback catches the
+  error with `pcall`: later statements fail too, and if the callback still returns, `db.tx`
+  raises `lur.db.tx: transaction was aborted by an earlier error and rolled back (…)`, with
+  the message of the statement that aborted it in the parentheses (so a caught
+  serialization conflict still reads `SQLSTATE 40001`). To carry on after an error, run
+  `tx.exec("SAVEPOINT s")` before the statement and `tx.exec("ROLLBACK TO SAVEPOINT s")`
+  after it fails. `db.tx` also raises if a statement failed and the callback's own
+  `COMMIT` or `ROLLBACK` left no transaction to commit
+  (`lur.db.tx: the callback ended the transaction itself, …`).
 - **`db.tx` / `kv.update` can fail** — on Postgres they run at `SERIALIZABLE` and may
   raise a serialization conflict with a stable, locale-independent message containing
   `SQLSTATE 40001`; on SQLite they may raise once busy retries run out. `lur` does
