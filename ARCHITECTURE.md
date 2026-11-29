@@ -359,6 +359,14 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - **Invariant: a changed connection is not reused.** The pool's `after_release`
   (`lockdown::is_reusable`) closes a connection that is mid-transaction, or on which script
   SQL used a settings pragma or created something in `temp`.
+- **Invariant: a transaction that leaves foreign keys unchecked checks them before commit.**
+  `db.tx(fn, { foreign_keys = false })` turns `foreign_keys` off before `BEGIN IMMEDIATE`, the
+  only time SQLite takes the change, marking the connection changed so that it is closed.
+  `commit_checked` then runs `PRAGMA foreign_key_check` and rolls back on any row. Inside a
+  transaction, setting the pragma is refused, since SQLite would ignore it. Rejected:
+  `PRAGMA defer_foreign_keys`, which still runs `ON DELETE` actions and fails the commit of a
+  create-copy-drop-rename rebuild. The check covers the whole database, so its cost grows with
+  the data and an older violation also stops the commit.
 - **Rolled-back transactions.** Some errors make SQLite roll back by itself, and statements
   after that would commit one by one. After a failed statement, and before the next one when
   the script cancelled a call (`lur.async.race`/`all`), `SqliteTransaction` asks whether the

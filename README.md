@@ -614,7 +614,7 @@ native to the backend.
 | --- | --- | --- |
 | `exec(sql, ...params)` | `{ rows_affected, last_insert_id }` | |
 | `query(sql, ...params)` | rows (tables keyed by column) | |
-| `tx(fn)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
+| `tx(fn, opts?)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
 - Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
 - **Postgres parameter types** — each call sends a value as the type it has in Lua: whole
@@ -655,16 +655,24 @@ native to the backend.
   `lur.db: transaction statements are not allowed; use lur.db.tx`. `SAVEPOINT`, `RELEASE` and
   `ROLLBACK TO` work inside `db.tx` only.
 - **A SQLite connection's state lasts one call.** Temporary tables, views, indexes and
-  triggers, and `PRAGMA` settings held by the connection (`foreign_keys`, `query_only`, …),
+  triggers, and `PRAGMA` settings held by the connection (`query_only`,
+  `case_sensitive_like`, …),
   last until the `exec`/`query` call that made them returns, or until the end of the `db.tx`
   they were made in. To use them, do so in one `db.tx`. `lur` then closes that connection and
   opens another when one is next needed, which takes about a millisecond. Reading a pragma,
   and setting `user_version` or `application_id` (both stored in the database file), do not
   cost the connection.
-- **`PRAGMA foreign_keys` has no effect inside a transaction**, so `db.tx` cannot rebuild a
-  table that foreign keys reference. One `db.exec` holding `PRAGMA foreign_keys = OFF` and the
-  statements that rebuild the table can, but it is not atomic: if a statement fails, those
-  before it stay done. Check the result with `db.query("PRAGMA foreign_key_check")`.
+- **SQLite foreign keys are on**, so dropping a referenced table runs the `ON DELETE` actions
+  of the rows that reference it: with `ON DELETE CASCADE`, rebuilding a parent table this way
+  deletes its child rows. SQLite ignores `PRAGMA foreign_keys` inside a transaction, so setting
+  it in `db.tx` is refused (`not authorized`).
+- **`db.tx(fn, { foreign_keys = false })`** runs one transaction with foreign key checks and
+  actions off, for rebuilding such a table. Before committing, `lur` runs
+  `PRAGMA foreign_key_check` over the whole database; any violation, including one that was
+  there before, rolls the transaction back:
+  `lur.db.tx: foreign key check failed: …`. So does a check that cannot run, such as with a
+  foreign key mismatch in the schema: `lur.db.tx: foreign key check: …`. SQLite only:
+  Postgres raises if `opts.foreign_keys` is given. Unknown `opts` keys raise.
 - **SQLite can roll a transaction back by itself** (`INSERT OR ROLLBACK`, a trigger's
   `RAISE(ROLLBACK, …)`, a full disk). Later statements in that `db.tx` then fail, and so does
   `db.tx` even if the callback caught the error:

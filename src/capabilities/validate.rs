@@ -913,8 +913,13 @@ fn schema(lua: &Lua, node: Node, fname: &str) -> mlua::Result<mlua::AnyUserData>
     lua.create_userdata(Schema(Arc::new(node)))
 }
 
-/// The optional `opts` table of a constructor, with unknown keys rejected.
-fn opts_of(value: Value, fname: &str, pos: usize, allowed: &[&str]) -> mlua::Result<Option<Table>> {
+/// An optional `opts` table, with unknown keys rejected.
+pub(super) fn opts_of(
+    value: Value,
+    fname: &str,
+    pos: usize,
+    allowed: &[&str],
+) -> mlua::Result<Option<Table>> {
     let t = match value {
         Value::Nil => return Ok(None),
         Value::Table(t) => t,

@@ -118,9 +118,15 @@ pub(crate) enum Backend {
 }
 
 impl Backend {
-    pub(crate) async fn begin(&self) -> mlua::Result<Transaction> {
+    /// `asked` is the script's `foreign_keys` option, `None` when it gave none.
+    pub(crate) async fn begin(&self, asked: Option<ForeignKeys>) -> mlua::Result<Transaction> {
         match self {
-            Backend::Sqlite(b) => Ok(Transaction::Sqlite(b.begin().await?)),
+            Backend::Sqlite(b) => Ok(Transaction::Sqlite(
+                b.begin(asked.unwrap_or_default()).await?,
+            )),
+            Backend::Postgres(_) if asked.is_some() => Err(Error::runtime(
+                "lur.db.tx: opts.foreign_keys is only supported on SQLite",
+            )),
             Backend::Postgres(b) => Ok(Transaction::Postgres(b.begin().await?)),
         }
     }
@@ -168,6 +174,16 @@ pub(crate) struct Ttl {
     pub ms: i64,
     /// Reset the expiry on every call, not only when the key has none.
     pub renew: bool,
+}
+
+/// When a transaction's foreign keys are checked.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ForeignKeys {
+    /// By each statement, with `ON DELETE` and `ON UPDATE` actions.
+    #[default]
+    Enforced,
+    /// Only before the commit; no actions run. `SQLite` only.
+    CheckedAtCommit,
 }
 
 /// A write transaction over some backend.

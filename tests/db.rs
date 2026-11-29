@@ -545,7 +545,212 @@ fn tx_keeps_going_after_an_error_that_leaves_it_open() {
     .expect("the transaction commits");
 }
 
-// The way README gives to rebuild a table that foreign keys reference.
+/// A `parent` row that one `child` row references with `ON DELETE CASCADE`.
+const PARENT_AND_CHILD: &str = r"
+local db = lur.db
+db.exec('CREATE TABLE parent (id INTEGER PRIMARY KEY)')
+db.exec('CREATE TABLE child (parent_id INTEGER REFERENCES parent (id) ON DELETE CASCADE)')
+db.exec('INSERT INTO parent VALUES (1)')
+db.exec('INSERT INTO child VALUES (1)')
+local function assert_enforced()
+  for _ = 1, 30 do
+    assert(db.query('PRAGMA foreign_keys')[1].foreign_keys == 1, 'foreign keys left off')
+    db.tx(function(tx)
+      assert(tx.query('PRAGMA foreign_keys')[1].foreign_keys == 1, 'foreign keys off in tx')
+    end)
+  end
+end
+";
+
+fn run_with_parent_and_child(script: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(&format!("{PARENT_AND_CHILD}\n{script}"))
+        .expect("script passes");
+}
+
+#[test]
+fn tx_without_foreign_keys_rebuilds_a_referenced_table() {
+    run_with_parent_and_child(
+        r"
+db.tx(function(tx)
+  tx.exec('CREATE TABLE rebuilt (id INTEGER PRIMARY KEY, name TEXT)')
+  tx.exec('INSERT INTO rebuilt (id) SELECT id FROM parent')
+  tx.exec('DROP TABLE parent')
+  tx.exec('ALTER TABLE rebuilt RENAME TO parent')
+end, { foreign_keys = false })
+assert(#db.query('SELECT * FROM child') == 1, 'child rows are kept')
+assert(db.query('SELECT name FROM parent WHERE id = 1')[1] ~= nil, 'parent is rebuilt')
+assert_enforced()
+assert(not pcall(db.exec, 'INSERT INTO child VALUES (99)'))
+",
+    );
+}
+
+#[test]
+fn tx_with_foreign_keys_runs_on_delete_actions() {
+    run_with_parent_and_child(
+        r"
+for _, opts in ipairs({ {}, { foreign_keys = true } }) do
+  db.exec('INSERT OR IGNORE INTO parent VALUES (1)')
+  db.exec('INSERT INTO child VALUES (1)')
+  db.tx(function(tx) tx.exec('DELETE FROM parent') end, opts)
+  assert(#db.query('SELECT * FROM child') == 0, 'cascade runs')
+end
+",
+    );
+}
+
+#[test]
+fn tx_without_foreign_keys_rolls_back_a_broken_reference() {
+    run_with_parent_and_child(
+        r#"
+-- A table by this name must not stand in for the check.
+db.exec('CREATE TABLE pragma_foreign_key_check (x)')
+local function broken(expected, change)
+  local ok, err = pcall(db.tx, function(tx)
+    tx.exec('CREATE TABLE marker (x)')
+    change(tx)
+  end, { foreign_keys = false })
+  assert(not ok, 'commit must fail')
+  err = tostring(err)
+  assert(err:find('lur.db.tx: foreign key check failed: ' .. expected, 1, true), err)
+  assert(#db.query("SELECT 1 FROM sqlite_master WHERE name = 'marker'") == 0, 'rolled back')
+  assert(#db.query('SELECT * FROM child') == 1, 'child unchanged')
+  assert(#db.query('SELECT * FROM parent') == 1, 'parent unchanged')
+end
+broken('rowid 2 of table "child" has no matching row in "parent"', function(tx)
+  tx.exec('INSERT INTO child VALUES (99)')
+end)
+broken('rowid 1 of table "child" has no matching row in "parent"', function(tx)
+  tx.exec('DROP TABLE parent')
+  tx.exec('CREATE TABLE parent (id INTEGER PRIMARY KEY)')
+end)
+assert_enforced()
+db.exec('INSERT INTO child VALUES (1)')
+"#,
+    );
+}
+
+#[test]
+fn tx_foreign_key_check_describes_a_table_without_rowid() {
+    run_with_parent_and_child(
+        r#"
+db.exec('CREATE TABLE tag (name TEXT PRIMARY KEY, parent_id REFERENCES parent) WITHOUT ROWID')
+local ok, err = pcall(db.tx, function(tx)
+  tx.exec("INSERT INTO tag VALUES ('a', 99)")
+end, { foreign_keys = false })
+assert(not ok)
+err = tostring(err)
+assert(err:find('a row of table "tag" has no matching row in "parent"', 1, true), err)
+assert(#db.query('SELECT * FROM tag') == 0)
+"#,
+    );
+}
+
+#[test]
+fn tx_reports_a_foreign_key_check_that_cannot_run() {
+    run_with_parent_and_child(
+        r#"
+db.exec('CREATE TABLE loose (id INTEGER)')
+local ok, err = pcall(db.tx, function(tx)
+  tx.exec('CREATE TABLE bad (loose_id REFERENCES loose (id))')
+end, { foreign_keys = false })
+assert(not ok)
+err = tostring(err)
+assert(err:find('lur.db.tx: foreign key check: ', 1, true), err)
+assert(err:find('foreign key mismatch', 1, true), err)
+assert(#db.query("SELECT 1 FROM sqlite_master WHERE name = 'bad'") == 0, 'rolled back')
+assert_enforced()
+"#,
+    );
+}
+
+#[test]
+fn tx_without_foreign_keys_still_rolls_back_on_error() {
+    run_with_parent_and_child(
+        r"
+local ok = pcall(db.tx, function(tx)
+  tx.exec('DELETE FROM child')
+  error('stop')
+end, { foreign_keys = false })
+assert(not ok)
+assert(#db.query('SELECT * FROM child') == 1)
+assert_enforced()
+",
+    );
+}
+
+#[test]
+fn tx_foreign_key_check_covers_rows_the_transaction_did_not_touch() {
+    run_with_parent_and_child(
+        r"
+db.exec('PRAGMA foreign_keys = OFF; INSERT INTO child VALUES (99)')
+local ok, err = pcall(db.tx, function() end, { foreign_keys = false })
+assert(not ok)
+err = tostring(err)
+assert(err:find('lur.db.tx: foreign key check failed: rowid 2', 1, true), err)
+db.tx(function() end)
+",
+    );
+}
+
+#[test]
+fn tx_without_foreign_keys_leaves_nothing_behind_when_cancelled() {
+    run_with_parent_and_child(
+        r"
+lur.async.race({
+  function()
+    db.tx(function(tx)
+      tx.exec('INSERT INTO child VALUES (99)')
+      lur.async.sleep(60000)
+    end, { foreign_keys = false })
+  end,
+  function() lur.async.sleep(200) end,
+})
+assert_enforced()
+assert(#db.query('SELECT * FROM child') == 1)
+",
+    );
+}
+
+#[test]
+fn tx_without_foreign_keys_reports_a_transaction_sqlite_rolled_back() {
+    run_with_parent_and_child(
+        r"
+local ok, err = pcall(db.tx, function(tx)
+  assert(not pcall(tx.exec, 'INSERT OR ROLLBACK INTO parent VALUES (1)'))
+  assert(not pcall(tx.exec, 'INSERT INTO child VALUES (99)'))
+end, { foreign_keys = false })
+assert(not ok)
+err = tostring(err)
+assert(err:find('rolled the transaction back', 1, true), err)
+assert(#db.query('SELECT * FROM child') == 1)
+assert_enforced()
+",
+    );
+}
+
+#[test]
+fn tx_rejects_options_it_does_not_know() {
+    run_with_parent_and_child(
+        r#"
+local function rejects(message, opts)
+  local ran = false
+  local ok, err = pcall(db.tx, function() ran = true end, opts)
+  assert(not ok and not ran, 'must be rejected: ' .. message)
+  assert(tostring(err):find(message, 1, true), tostring(err))
+end
+rejects('lur.db.tx: unknown option "foreign_key"', { foreign_key = false })
+rejects('lur.db.tx: opts keys must be strings, got number', { false })
+rejects('lur.db.tx: opts.foreign_keys must be boolean, got string', { foreign_keys = 'off' })
+rejects('lur.db.tx: argument #2 must be table, got boolean', false)
+db.tx(function() end, nil)
+"#,
+    );
+}
+
+// Outside a transaction, `foreign_keys` can still be set for the rest of one call.
 #[test]
 fn a_referenced_table_can_be_rebuilt_in_one_exec() {
     let dir = tempfile::tempdir().unwrap();
