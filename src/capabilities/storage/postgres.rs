@@ -9,6 +9,15 @@
 //!   binary wire format with no generic to-text, and text forms like `timestamptz` depend on
 //!   server `TimeZone`/`DateStyle`. Users cast (`col::text`). Lua strings bind as `text` if
 //!   valid UTF-8, else `bytea`; mismatched target columns need an explicit `$1::bytea` cast.
+//! - **Prepared statements are cached per SQL text and parameter types** (see
+//!   `script_query`). Unnamed statements would also be safe, at one more round trip
+//!   per script query.
+//! - **A nil is sent as `text`**, so a non-text column needs a cast. Leaving the type
+//!   unspecified for the server to infer fails where the SQL gives it nothing to
+//!   infer from.
+//! - **`db.tx` probes for an aborted transaction before `COMMIT`**, only after a
+//!   statement failed. `sqlx` exposes neither the server's transaction status nor
+//!   the command tag, and a savepoint may have recovered the transaction.
 //! - **Postgres `db.tx`/`kv.update` use `SERIALIZABLE`** because the database may be shared
 //!   with non-lur writers; an advisory lock only serializes cooperating writers. Hence they're
 //!   fallible and never auto-retried (the body may have side effects).
@@ -22,64 +31,116 @@ use sqlx::{Column, Postgres, Row, TypeInfo, ValueRef};
 use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
 use crate::capabilities::null;
 
-/// SQLSTATE `40001`. Matched by code: the message is localized, the code isn't.
-fn is_serialization_failure(e: &sqlx::Error) -> bool {
+const SERIALIZATION_FAILURE: &str = "40001";
+const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+
+/// Matched by code: the message is localized, the code isn't.
+fn has_sqlstate(e: &sqlx::Error, sqlstate: &str) -> bool {
     e.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
-        .is_some_and(|code| code == "40001")
+        .is_some_and(|code| code == sqlstate)
 }
 
 /// `"{ctx}: {e}"`, except a serialization failure gets a stable message that a
 /// `pcall` retry loop can match.
-fn map_pg_error(ctx: &str, e: &sqlx::Error) -> Error {
-    if is_serialization_failure(e) {
-        Error::runtime(format!(
+fn pg_error_message(ctx: &str, e: &sqlx::Error) -> String {
+    if has_sqlstate(e, SERIALIZATION_FAILURE) {
+        format!(
             "{ctx}: serialization failure (SQLSTATE 40001): concurrent transaction conflict, retry the transaction"
-        ))
+        )
     } else {
-        Error::runtime(format!("{ctx}: {e}"))
+        format!("{ctx}: {e}")
     }
+}
+
+fn map_pg_error(ctx: &str, e: &sqlx::Error) -> Error {
+    Error::runtime(pg_error_message(ctx, e))
 }
 
 /// A dynamically-bound Postgres query.
-pub(crate) type PgQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
+type PgQuery = sqlx::query::Query<'static, Postgres, PgArguments>;
 
-/// Bind each Lua value as a positional (`$n`) parameter.
-pub(crate) fn bind_all<'q>(mut q: PgQuery<'q>, params: &[Value]) -> mlua::Result<PgQuery<'q>> {
-    for v in params {
-        q = bind_one(q, v)?;
-    }
-    Ok(q)
+/// A script value, as the Postgres type it is sent as.
+enum Param {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
 }
 
-fn bind_one<'q>(q: PgQuery<'q>, v: &Value) -> mlua::Result<PgQuery<'q>> {
-    Ok(match v {
-        // Bound as a text NULL; non-text columns may need an explicit `$1::int`.
-        Value::Nil => q.bind(None::<String>),
-        Value::UserData(_) if null::is_null(v) => q.bind(None::<String>),
-        Value::Boolean(b) => q.bind(*b),
-        Value::Integer(i) => q.bind(*i),
-        Value::Number(n) => {
-            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64 {
-                q.bind(*n as i64)
-            } else {
-                q.bind(*n)
+impl Param {
+    fn from_lua(v: &Value) -> mlua::Result<Self> {
+        Ok(match v {
+            Value::Nil => Self::Null,
+            Value::UserData(_) if null::is_null(v) => Self::Null,
+            Value::Boolean(b) => Self::Bool(*b),
+            Value::Integer(i) => Self::Int(*i),
+            Value::Number(n) => {
+                if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64 {
+                    Self::Int(*n as i64)
+                } else {
+                    Self::Float(*n)
+                }
             }
-        }
-        Value::String(s) => {
-            let bytes = s.as_bytes();
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => q.bind(text.to_owned()),
-                Err(_) => q.bind(bytes.to_vec()),
+            Value::String(s) => {
+                let bytes = s.as_bytes();
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => Self::Text(text.to_owned()),
+                    Err(_) => Self::Bytes(bytes.to_vec()),
+                }
             }
+            other => {
+                return Err(Error::runtime(format!(
+                    "lur.db: cannot bind a {} value (encode tables with lur.json.encode)",
+                    other.type_name()
+                )));
+            }
+        })
+    }
+
+    /// One letter per Postgres type that [`Self::bind`] sends.
+    fn type_tag(&self) -> char {
+        match self {
+            Self::Null | Self::Text(_) => 't',
+            Self::Bool(_) => 'b',
+            Self::Int(_) => 'i',
+            Self::Float(_) => 'f',
+            Self::Bytes(_) => 'y',
         }
-        other => {
-            return Err(Error::runtime(format!(
-                "lur.db: cannot bind a {} value (encode tables with lur.json.encode)",
-                other.type_name()
-            )));
+    }
+
+    fn bind(self, q: PgQuery) -> PgQuery {
+        match self {
+            // A text NULL; non-text columns need an explicit cast such as `$1::int`.
+            Self::Null => q.bind(None::<String>),
+            Self::Bool(b) => q.bind(b),
+            Self::Int(i) => q.bind(i),
+            Self::Float(n) => q.bind(n),
+            Self::Text(s) => q.bind(s),
+            Self::Bytes(b) => q.bind(b),
         }
-    })
+    }
+}
+
+/// A script's statement with `params` bound as `$n`.
+///
+/// `sqlx` caches prepared statements by SQL text alone, but Postgres fixes the
+/// parameter types at prepare time and would read a later value of another type
+/// as the first one. The trailing comment makes the types part of the cache key,
+/// and keeps script SQL from matching `lur`'s own statements.
+fn script_query(sql: &str, params: &[Value]) -> mlua::Result<PgQuery> {
+    let params = params
+        .iter()
+        .map(Param::from_lua)
+        .collect::<mlua::Result<Vec<_>>>()?;
+    let tags: String = params.iter().map(Param::type_tag).collect();
+    // The newline ends a `--` comment the script's SQL may finish with.
+    let keyed = format!("{sql}\n--lur:{tags}");
+    let query = sqlx::query(sqlx::AssertSqlSafe(keyed));
+    Ok(params.into_iter().fold(query, |q, p| p.bind(q)))
 }
 
 /// Convert a row to a Lua table keyed by column name. Non-core types error with
@@ -200,7 +261,7 @@ impl PgBackend {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<super::ExecResult> {
-        let res = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
+        let res = script_query(&sql, &params)?
             .execute(&self.pool)
             .await
             .map_err(|e| Error::runtime(format!("lur.db.exec: {e}")))?;
@@ -217,7 +278,7 @@ impl PgBackend {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<Table> {
-        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
+        let rows = script_query(&sql, &params)?
             .fetch_all(&self.pool)
             .await
             .map_err(|e| Error::runtime(format!("lur.db.query: {e}")))?;
@@ -431,6 +492,7 @@ impl PgBackend {
             .map_err(|e| Error::runtime(format!("lur.db.tx: begin: {e}")))?;
         Ok(PgTransaction {
             tx: tokio::sync::Mutex::new(Some(tx)),
+            failure: std::sync::Mutex::new(None),
         })
     }
 
@@ -533,9 +595,47 @@ async fn write_updated(
 /// cancellation) rolls back via sqlx.
 pub(crate) struct PgTransaction {
     tx: tokio::sync::Mutex<Option<sqlx::Transaction<'static, Postgres>>>,
+    /// The statement failure that may have aborted the transaction.
+    failure: std::sync::Mutex<Option<Failure>>,
+}
+
+struct Failure {
+    message: String,
+    followed_by_success: bool,
 }
 
 impl PgTransaction {
+    /// Note how a statement ended, and voice its error.
+    fn track<T>(&self, ctx: &str, outcome: sqlx::Result<T>) -> mlua::Result<T> {
+        let mut slot = self.failure_slot();
+        match outcome {
+            Ok(value) => {
+                if let Some(failure) = slot.as_mut() {
+                    failure.followed_by_success = true;
+                }
+                Ok(value)
+            }
+            Err(e) => {
+                let message = pg_error_message(ctx, &e);
+                // With nothing succeeding since, this error follows from the first.
+                if slot.as_ref().is_none_or(|f| f.followed_by_success) {
+                    *slot = Some(Failure {
+                        message: message.clone(),
+                        followed_by_success: false,
+                    });
+                }
+                Err(Error::runtime(message))
+            }
+        }
+    }
+
+    fn failure_slot(&self) -> std::sync::MutexGuard<'_, Option<Failure>> {
+        // The slot holds a plain value, so a poisoned lock is still usable.
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) async fn exec(
         &self,
         _lua: &Lua,
@@ -546,10 +646,8 @@ impl PgTransaction {
         let tx = guard
             .as_mut()
             .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let res = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| map_pg_error("lur.db.tx exec", &e))?;
+        let outcome = script_query(&sql, &params)?.execute(&mut **tx).await;
+        let res = self.track("lur.db.tx exec", outcome)?;
         Ok(super::ExecResult {
             rows_affected: res.rows_affected(),
             last_insert_id: 0,
@@ -566,10 +664,8 @@ impl PgTransaction {
         let tx = guard
             .as_mut()
             .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| map_pg_error("lur.db.tx query", &e))?;
+        let outcome = script_query(&sql, &params)?.fetch_all(&mut **tx).await;
+        let rows = self.track("lur.db.tx query", outcome)?;
         let out = lua.create_table()?;
         for (i, row) in rows.iter().enumerate() {
             out.raw_set(i as i64 + 1, read_row(lua, row)?)?;
@@ -579,8 +675,12 @@ impl PgTransaction {
 
     pub(crate) async fn commit(&self) -> mlua::Result<()> {
         let mut guard = self.tx.lock().await;
-        if let Some(tx) = guard.take() {
-            // A failed commit drops `tx`, which rolls back.
+        if let Some(mut tx) = guard.take() {
+            // An error from here on drops `tx`, which rolls back.
+            let failure = self.failure_slot().take();
+            if let Some(failure) = failure {
+                ensure_committable(&mut tx, &failure.message).await?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| map_pg_error("lur.db.tx: commit", &e))?;
@@ -594,6 +694,23 @@ impl PgTransaction {
             let _ = tx.rollback().await;
         }
     }
+}
+
+/// Postgres answers `COMMIT` of an aborted transaction by rolling back without
+/// an error, so ask first. `SAVEPOINT` is refused if the transaction is aborted,
+/// and also if there is none left because the script ended it.
+async fn ensure_committable(conn: &mut sqlx::PgConnection, cause: &str) -> mlua::Result<()> {
+    let Err(e) = sqlx::query("SAVEPOINT lur_probe").execute(conn).await else {
+        return Ok(());
+    };
+    let reason = if has_sqlstate(&e, IN_FAILED_SQL_TRANSACTION) {
+        "transaction was aborted by an earlier error and rolled back"
+    } else if has_sqlstate(&e, NO_ACTIVE_SQL_TRANSACTION) {
+        "the callback ended the transaction itself, so which of its writes were kept is unknown"
+    } else {
+        return Err(map_pg_error("lur.db.tx: commit", &e));
+    };
+    Err(Error::runtime(format!("lur.db.tx: {reason} ({cause})")))
 }
 
 /// True when no live row exists for `key`.

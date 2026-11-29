@@ -797,6 +797,11 @@ busy-retry numbers) are in the [README](../README.md#lurdb).
 - **Placeholders**: `?` on SQLite, `$1, $2, …` on Postgres.
 - **`last_insert_id` is SQLite-only**: always `0` on Postgres; use
   `INSERT … RETURNING id` via `db.query`.
+- **Postgres parameter types**: a value is sent as its Lua type: a string as `text`
+  (`bytea` if not valid UTF-8) and `nil`/`lur.null` as `text`. Cast where the target
+  needs another type, e.g. `$1::jsonb` or `$1::bigint`.
+- **A failed statement aborts a Postgres transaction**: `db.tx` raises even if the
+  callback caught the error, unless it rolled back to a `SAVEPOINT`.
 - **Postgres row types**: only integers, floats and text/bytea types map to Lua; anything
   else (`numeric`, `timestamptz`, `jsonb`, `uuid`, `bool`, arrays, …) raises, so cast it,
   e.g. `col::text`.

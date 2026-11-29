@@ -136,6 +136,197 @@ fn pg_tx_commits_and_rolls_back() {
 }
 
 #[test]
+fn pg_exec_binds_each_call_with_its_own_types() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_exec_types");
+    rt.run(&format!(
+        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
+         lur.db.exec('CREATE TABLE {t} (i BIGINT, f DOUBLE PRECISION)')\n\
+         lur.db.tx(function(tx)\n\
+           local sql = 'INSERT INTO {t} VALUES ($1, $2)'\n\
+           tx.exec(sql, 1, 1.5)\n\
+           tx.exec(sql, 1.5, 2)\n\
+         end)\n\
+         local rows = lur.db.query('SELECT i, f FROM {t} ORDER BY f')\n\
+         assert(rows[1].i == 1 and rows[1].f == 1.5, 'first call')\n\
+         assert(rows[2].i == 2, 'float into bigint is cast, got ' .. tostring(rows[2].i))\n\
+         assert(rows[2].f == 2, 'integer into double is cast, got ' .. tostring(rows[2].f))\n\
+         local ok = pcall(lur.db.tx, function(tx)\n\
+           tx.exec('INSERT INTO {t} (i) VALUES ($1)', 1)\n\
+           tx.exec('INSERT INTO {t} (i) VALUES ($1)', 'abcdefgh')\n\
+         end)\n\
+         assert(not ok, 'text into bigint must raise')\n\
+         assert(#lur.db.query('SELECT i FROM {t}') == 2, 'nothing else stored')\n\
+         lur.db.exec('DROP TABLE {t}')"
+    ))
+    .expect("each call binds its own types");
+}
+
+#[test]
+fn pg_nil_is_sent_as_text_whatever_ran_before() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_nil");
+    rt.run(&format!(
+        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
+         lur.db.exec('CREATE TABLE {t} (i BIGINT)')\n\
+         for _ = 1, 3 do\n\
+           lur.db.exec('INSERT INTO {t} VALUES ($1)', 1)\n\
+           assert(not pcall(lur.db.exec, 'INSERT INTO {t} VALUES ($1)', lur.null), 'needs a cast')\n\
+           lur.db.exec('INSERT INTO {t} VALUES ($1::bigint)', lur.null)\n\
+         end\n\
+         assert(#lur.db.query('SELECT i FROM {t}') == 6, 'integers and cast nulls')\n\
+         lur.db.exec('DROP TABLE {t}')"
+    ))
+    .expect("nil binds the same way on every call");
+}
+
+#[test]
+fn pg_query_binds_each_call_with_its_own_types() {
+    let Some(rt) = pg_runtime() else { return };
+    rt.run(
+        "local function echo(q, v) return q('SELECT $1 AS v', v)[1].v end\n\
+         lur.db.tx(function(tx)\n\
+           assert(echo(tx.query, 1) == 1, 'tx integer')\n\
+           assert(echo(tx.query, 'abcdefgh') == 'abcdefgh', 'tx string')\n\
+           assert(echo(tx.query, 1.5) == 1.5, 'tx float')\n\
+           local function len(v) return tx.query('SELECT octet_length($1) AS n', v)[1].n end\n\
+           assert(len('abc') == 3, 'text')\n\
+           assert(len('\\255\\254\\253\\252') == 4, 'bytea after text')\n\
+           local function text(v) return tx.query('SELECT $1::text AS v', v)[1].v end\n\
+           assert(text(7) == '7', 'integer as text')\n\
+           assert(text(true) == 'true', 'boolean after integer')\n\
+         end)\n\
+         for _ = 1, 3 do\n\
+           assert(echo(lur.db.query, 1) == 1, 'integer')\n\
+           assert(echo(lur.db.query, 'abcdefgh') == 'abcdefgh', 'string')\n\
+         end",
+    )
+    .expect("each query binds its own types");
+}
+
+/// Script SQL that matches one of `lur`'s own statements still gets its own types.
+#[test]
+fn pg_script_sql_matching_an_internal_statement_binds_its_own_types() {
+    let Some(rt) = pg_runtime() else { return };
+    // Sent as `text`, the one byte of `true` would name the key "\1".
+    rt.run(
+        "lur.kv.set('\\1', 'keep')\n\
+         for _ = 1, 20 do lur.kv.delete('pg_internal_sql') end\n\
+         for _ = 1, 20 do\n\
+           local ok = pcall(lur.db.exec, 'DELETE FROM lur_kv WHERE key = $1', true)\n\
+           assert(not ok, 'boolean compared with text must raise')\n\
+         end\n\
+         assert(lur.kv.get('\\1') == 'keep', 'the key survives')\n\
+         lur.kv.delete('\\1')",
+    )
+    .expect("script statements do not share lur's cache entries");
+}
+
+/// The statement cache still works: one prepared statement per SQL and type set.
+#[test]
+fn pg_repeated_statement_is_prepared_once_per_type_set() {
+    let Some(rt) = pg_runtime() else { return };
+    rt.run(
+        "lur.db.tx(function(tx)\n\
+           for i = 1, 3 do tx.query('SELECT $1 AS prepared_once', i) end\n\
+           tx.query('SELECT $1 AS prepared_once', 'x')\n\
+           local n = tx.query([[SELECT count(*) AS n FROM pg_prepared_statements\n\
+             WHERE statement LIKE 'SELECT $1 AS prepared_once%']])[1].n\n\
+           assert(n == 2, 'one per type set, got ' .. n)\n\
+         end)",
+    )
+    .expect("prepared statements are reused");
+}
+
+/// Postgres answers `COMMIT` of an aborted transaction with a silent rollback.
+#[test]
+fn pg_tx_raises_when_a_caught_error_aborted_it() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_aborted");
+    rt.run(&format!(
+        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
+         lur.db.exec('CREATE TABLE {t} (x BIGINT)')\n\
+         for _, method in ipairs({{ 'exec', 'query' }}) do\n\
+           local ok, err = pcall(lur.db.tx, function(tx)\n\
+             tx.exec('INSERT INTO {t} VALUES (1)')\n\
+             assert(not pcall(tx[method], 'SELECT * FROM {t}_missing'))\n\
+             assert(not pcall(tx.exec, 'SELECT 1'), 'refused while aborted')\n\
+           end)\n\
+           assert(not ok, method .. ': tx must raise')\n\
+           assert(tostring(err):find('lur.db.tx: transaction was aborted by an earlier error and rolled back', 1, true), tostring(err))\n\
+           assert(tostring(err):find('{t}_missing', 1, true), 'names the first failure: ' .. tostring(err))\n\
+           assert(#lur.db.query('SELECT x FROM {t}') == 0, method .. ': rolled back')\n\
+         end\n\
+         lur.db.tx(function(tx) tx.exec('INSERT INTO {t} VALUES (2)') end)\n\
+         assert(#lur.db.query('SELECT x FROM {t}') == 1, 'pool is usable afterwards')\n\
+         lur.db.exec('DROP TABLE {t}')"
+    ))
+    .expect("an aborted transaction is reported");
+}
+
+#[test]
+fn pg_tx_raises_when_the_callback_ends_it_after_a_caught_error() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_ended");
+    rt.run(&format!(
+        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
+         lur.db.exec('CREATE TABLE {t} (x BIGINT)')\n\
+         local ok, err = pcall(lur.db.tx, function(tx)\n\
+           tx.exec('INSERT INTO {t} VALUES (1)')\n\
+           assert(not pcall(tx.exec, 'SELECT * FROM {t}_missing'))\n\
+           tx.exec('COMMIT')\n\
+         end)\n\
+         assert(not ok, 'tx must raise')\n\
+         assert(tostring(err):find('lur.db.tx: the callback ended the transaction', 1, true), tostring(err))\n\
+         assert(#lur.db.query('SELECT x FROM {t}') == 0, 'nothing stored')\n\
+         lur.db.exec('DROP TABLE {t}')"
+    ))
+    .expect("an ended transaction is reported");
+}
+
+/// A retry loop matching the stable 40001 message must still see it.
+#[test]
+fn pg_tx_keeps_the_40001_message_when_the_callback_caught_it() {
+    let Some(rt) = pg_runtime() else { return };
+    let err = rt
+        .run(
+            "lur.db.tx(function(tx)\n\
+               pcall(tx.exec, [[DO $$ BEGIN RAISE SQLSTATE '40001'; END $$]])\n\
+               pcall(tx.exec, 'not valid sql')\n\
+             end)",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(SERIALIZATION_FAILURE_TAIL), "{err}");
+}
+
+#[test]
+fn pg_tx_commits_when_a_savepoint_recovered_from_an_error() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_savepoint");
+    rt.run(&format!(
+        "lur.db.exec('DROP TABLE IF EXISTS {t}')\n\
+         lur.db.exec('CREATE TABLE {t} (x BIGINT)')\n\
+         lur.db.tx(function(tx)\n\
+           tx.exec('INSERT INTO {t} VALUES (1)')\n\
+           tx.exec('SAVEPOINT s')\n\
+           assert(not pcall(tx.exec, 'INSERT INTO {t}_missing VALUES (1)'))\n\
+           tx.exec('ROLLBACK TO SAVEPOINT s')\n\
+         end)\n\
+         assert(#lur.db.query('SELECT x FROM {t}') == 1, 'committed')\n\
+         local _, err = pcall(lur.db.tx, function(tx)\n\
+           tx.exec('SAVEPOINT s')\n\
+           pcall(tx.exec, 'SELECT * FROM {t}_recovered')\n\
+           tx.exec('ROLLBACK TO SAVEPOINT s')\n\
+           pcall(tx.exec, 'SELECT * FROM {t}_fatal')\n\
+         end)\n\
+         assert(tostring(err):find('{t}_fatal', 1, true), 'names the later failure: ' .. tostring(err))\n\
+         lur.db.exec('DROP TABLE {t}')"
+    ))
+    .expect("a recovered transaction commits");
+}
+
+#[test]
 fn pg_kv_set_get_delete_add_cas() {
     let Some(rt) = pg_runtime() else { return };
     let k = unique("pgkv");
