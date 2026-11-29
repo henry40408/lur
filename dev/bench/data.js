@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795951251385,
+  "lastUpdate": 1795951799373,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10493,6 +10493,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1489499,
             "range": "± 20952",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "443ff7b996049d91fdab7039441e058e907ad265",
+          "message": "chore(deps): check unmaintained advisories across the whole graph (#263)\n\ncargo-deny 0.22.0, installed by CI since #258, changed the default of\nadvisories.unmaintained from \"all\" to \"workspace\", so unmaintained\ntransitive dependencies no longer fail the check. Set \"all\" to keep the\nprevious scope.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T19:26:13+08:00",
+          "tree_id": "55acac7a80ce3adb9c0e170e1e6c926c4b2956e6",
+          "url": "https://github.com/henry40408/lur/commit/443ff7b996049d91fdab7039441e058e907ad265"
+        },
+        "date": 1795951798554,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 382265,
+            "range": "± 5689",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5598,
+            "range": "± 46",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 184874,
+            "range": "± 2769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20099776,
+            "range": "± 198096",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3511851,
+            "range": "± 25140",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1838671,
+            "range": "± 26651",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1982218,
+            "range": "± 44756",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2164213,
+            "range": "± 48538",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1242800,
+            "range": "± 17824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1567392,
+            "range": "± 30387",
             "unit": "ns/iter"
           }
         ]
