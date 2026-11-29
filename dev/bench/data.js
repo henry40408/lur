@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1794743433104,
+  "lastUpdate": 1795946068934,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -10241,6 +10241,90 @@ window.BENCHMARK_DATA = {
             "name": "coroutine_resume_10k",
             "value": 1416868,
             "range": "± 91400",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "55f39c600df9158f93fdcbfa2e19a70593d1af34",
+          "message": "chore(deps): bump rust-toolchain from 1.99.1 to 1.100.0 (#253)\n\n* chore(deps): bump rust-toolchain from 1.99.1 to 1.100.0\n\nBumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.99.1 to 1.100.0.\n- [Release notes](https://github.com/rust-lang/rust/releases)\n- [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)\n- [Commits](https://github.com/rust-lang/rust/compare/1.99.1...1.100.0)\n\n---\nupdated-dependencies:\n- dependency-name: rust-toolchain\n  dependency-version: 1.100.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* fix: satisfy clippy map_unwrap_or_default on Rust 1.100\n\nRewrite .map(f).unwrap_or_default() as .map_or_default(f). Behavior is unchanged.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Heng-Yi Wu <2316687+henry40408@users.noreply.github.com>\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T17:48:09+08:00",
+          "tree_id": "dd2245c1fc2bf1fb3bef8c7b5d4ef83dbee31cab",
+          "url": "https://github.com/henry40408/lur/commit/55f39c600df9158f93fdcbfa2e19a70593d1af34"
+        },
+        "date": 1795946067886,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 380708,
+            "range": "± 4852",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5757,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 184333,
+            "range": "± 1215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20107337,
+            "range": "± 197936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3462893,
+            "range": "± 26627",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1945451,
+            "range": "± 11175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2011360,
+            "range": "± 21051",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2164762,
+            "range": "± 45406",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1274272,
+            "range": "± 23612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1409900,
+            "range": "± 29880",
             "unit": "ns/iter"
           }
         ]
