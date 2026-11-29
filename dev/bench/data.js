@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795972341845,
+  "lastUpdate": 1795977239736,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11237,6 +11237,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 246005,
             "range": "± 4247",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "455d969f1c138b202476153077d65d6b0ebaf38e",
+          "message": "fix(storage): stop SQLite statements when their call is cancelled (#271)\n\nA call dropped by lur.async.race or by a time limit left its statement\nrunning on the connection's worker thread, which could still commit it\nand kept the connection and any lock busy.\n\nMark the connection of a dropped statement: a progress handler interrupts\nthe statement and a commit hook refuses to commit. The pool takes the\nmark back once the worker is idle and reuses the connection.\n\nA db.tx in which a statement was cancelled is now rolled back as a whole,\nsince whether that statement took effect depends on timing.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:29:38+08:00",
+          "tree_id": "f4774c3307568c5d50481febd966e34d580b834f",
+          "url": "https://github.com/henry40408/lur/commit/455d969f1c138b202476153077d65d6b0ebaf38e"
+        },
+        "date": 1795977239356,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 242364,
+            "range": "± 8473",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3551,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 318281,
+            "range": "± 1630",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16019160,
+            "range": "± 50915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2446173,
+            "range": "± 14958",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1456012,
+            "range": "± 10461",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1503489,
+            "range": "± 21583",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2186915,
+            "range": "± 41235",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1282831,
+            "range": "± 9535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1618757,
+            "range": "± 7628",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8682,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9318,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 13495,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 382889,
+            "range": "± 1122",
             "unit": "ns/iter"
           }
         ]
