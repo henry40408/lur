@@ -11,6 +11,9 @@ version = 2
 # Deny crates with a known security advisory (RUSTSEC) or that have been yanked.
 # `ignore` holds advisory IDs we've reviewed and consciously accept.
 yanked = "deny"
+# Since cargo-deny 0.22 the default covers only direct dependencies; fail on any
+# unmaintained crate in the graph.
+unmaintained = "all"
 ignore = [
     # chrono, chrono-tz: unmaintained, no patched release; not a vulnerability. The
     # IANA data bundled by chrono-tz stops updating. Removal needs a jiff migration,
