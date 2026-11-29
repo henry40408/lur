@@ -373,3 +373,17 @@ fn version_flag_reports_a_build_stamped_version() {
     assert!(!version.is_empty(), "version stamp is non-empty");
     assert_ne!(version, "0.1.0", "does not fall back to the Cargo version");
 }
+
+#[test]
+fn serve_never_loads_the_app_as_bytecode() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.lua");
+    std::fs::write(&app, "\u{3}").unwrap();
+    lur()
+        .arg("serve")
+        .arg(&app)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("binary chunk"));
+}

@@ -287,8 +287,8 @@ unsafe URLs with `ammonia`'s allowlist.
 
 - Only `http`, `https` and `mailto` links survive, and links get
   `rel="noopener noreferrer"`.
-- `opts.base` (absolute URL) resolves relative `href`/`src`; without it they are kept as
-  written.
+- `opts.base` (absolute `http` or `https` URL; anything else raises) resolves relative
+  `href`/`src`; without it they are kept as written.
 - Broken markup is repaired.
 
 ```lua
@@ -602,8 +602,9 @@ cached responses.
 | `res.html()` | the same document node as `lur.html.parse(res.text())` |
 
 Every request and redirect hop is checked against the allowlist and the private-IP (SSRF)
-guard; TLS is always verified and proxy environment variables are ignored. The full guard
-list is in the [README](../README.md#lurhttp).
+guard; TLS is always verified and proxy environment variables are ignored. A redirect to
+another origin drops credential headers and `Host`. The full guard list is in the
+[README](../README.md#lurhttp).
 
 The examples need a network, so they are shown but not run.
 

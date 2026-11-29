@@ -114,6 +114,8 @@ lur serve <app.lua> [FLAGS]            # server
 lur docs                               # print the embedded usage guide
 ```
 
+Scripts are Luau source text; precompiled bytecode is refused.
+
 `SIZE` takes a binary (×1024) suffix: bare/`b`, `k`/`kb`, `m`/`mb`, `g`/`gb` (e.g.
 `256m`). `DURATION` takes `ms`, `s` (or bare), `m` (minutes), `h` (e.g. `500ms`, `2m`).
 
@@ -128,7 +130,7 @@ lur docs                               # print the embedded usage guide
 | `--allow-fs` | PATH | | Add a read + write root (repeatable). |
 | `--allow-env` | NAME | | Allow reading an environment variable (repeatable). |
 | `--allow-net` | HOST | | Allow a host or `host:port`; IPv6 as `::1`, `[::1]`, or `[::1]:port` (repeatable). |
-| `--allow-private` | — | off | Permit loopback/private/link-local/CGNAT/multicast addresses, incl. IPv6 forms embedding them (SSRF guard off). |
+| `--allow-private` | — | off | Permit loopback/private/link-local/CGNAT/multicast and cloud-metadata addresses, incl. IPv6 forms embedding them (SSRF guard off). |
 | `--memory` | SIZE | `256m` | Per-VM memory cap; `0` = unlimited. |
 | `--max-http-body` | SIZE | `16m` | Cap on a buffered `lur.http` response body. |
 | `--http-cache-max-entries` | N | `1024` | Cap on cached `lur.http` responses; least recently used are evicted; `0` = unlimited. |
@@ -375,8 +377,8 @@ URLs with `ammonia`'s allowlist.
 
 - Only `http`, `https` and `mailto` links survive, and links get
   `rel="noopener noreferrer"`.
-- `opts.base` (absolute URL) resolves relative `href`/`src`; without it they are kept as
-  written.
+- `opts.base` (absolute `http` or `https` URL; anything else raises) resolves relative
+  `href`/`src`; without it they are kept as written.
 - Broken markup is repaired.
 
 ```lua
@@ -573,6 +575,13 @@ Guards:
 
 - Every request and redirect hop is checked against the allowlist and the private-IP
   (SSRF) guard.
+- One call sends at most 10 requests, redirects included, and `opts.timeout` covers all
+  of them. 301, 302, 303, 307 and 308 are followed: 303, and 301 or 302 after a `POST`,
+  continue as a `GET` (`HEAD` stays `HEAD`) without the body.
+- Once a redirect leaves an origin (scheme, host and port), `Authorization`, `Cookie`,
+  `Cookie2`, `Proxy-Authorization`, `WWW-Authenticate` and `Host` are not sent again, even
+  if a later hop returns. Other headers, such as an API key under its own name, are sent on
+  every hop.
 - TLS is always verified; the body is capped by `--max-http-body`.
 - Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are ignored.
 

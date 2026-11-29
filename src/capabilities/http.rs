@@ -8,7 +8,7 @@
 //! **SSRF guard**
 //! - The private-address list is curated (loopback, private, link-local, unique-local, CGNAT,
 //!   cloud-metadata ranges, multicast, …), not the full IANA special-purpose registry. IPv6
-//!   forms embedding an IPv4 address (mapped, compatible, NAT64, 6to4) are judged by the
+//!   forms embedding an IPv4 address (mapped, compatible, SIIT, NAT64, 6to4) are judged by the
 //!   embedded address; Teredo `2001::/32` is not unpacked.
 //! - IP literals skip `SsrfResolver` (the connector dials them directly), so `url_allowed` is
 //!   their only private-address gate, for the first request and every redirect hop. Hostnames
@@ -17,6 +17,13 @@
 //!   remotely and bypasses the resolver.
 //! - Allowlist rules match IPs by address: an IPv4 rule does not match its IPv4-mapped IPv6
 //!   spelling, nor the reverse.
+//!
+//! **Redirects** (the `redirect` submodule)
+//! - Followed by `lur`, not reqwest, so that headers bound to an origin (credentials and
+//!   `Host`) are removed for good once a chain leaves it, even if it returns. Other headers a
+//!   script sets, such as an API key under its own name, are sent on every hop.
+//! - Rejected: a reqwest `redirect::Policy`, which can only follow, stop or fail a hop, not
+//!   edit its headers.
 //!
 //! **Helpers**
 //! - `res.text()`/`res.html()` are dot-called closures like `res.json()`. They share
@@ -63,7 +70,7 @@ use std::time::{Duration, Instant};
 
 use mlua::{Error, Lua, Table, Value};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Client, Method, Url, redirect};
+use reqwest::{Client, Method, Url};
 use sha2::{Digest, Sha256};
 
 use super::kv::ttl_ms_opt;
@@ -71,7 +78,7 @@ use super::{charset, html, json};
 use crate::policy::Policy;
 use crate::runtime::RunError;
 
-const MAX_REDIRECTS: usize = 10;
+mod redirect;
 
 /// What `lur.http` shares across its functions.
 pub(crate) struct HttpConfig {
@@ -186,31 +193,18 @@ fn ensure_client(cell: &OnceLock<Client>, policy: &Arc<Policy>) -> mlua::Result<
     Ok(cell.get().expect("client just set").clone())
 }
 
-/// Redirects re-check each hop; the resolver drops private IPs (SSRF).
+/// The resolver drops private IPs (SSRF). Redirects are left to [`redirect`].
 ///
 /// `no_proxy` disables reqwest's `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
 /// pickup: through a proxy, the target host is never resolved locally, so
 /// [`SsrfResolver`] would be bypassed and the proxy itself could sit on a
 /// private address. Proxy support is intentionally not implemented.
 fn build_client(policy: &Arc<Policy>) -> reqwest::Result<Client> {
-    let redirect_policy = {
-        let policy = Arc::clone(policy);
-        redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("lur.http: too many redirects");
-            }
-            if url_allowed(&policy, attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("lur.http: redirect target not allowed by the policy")
-            }
-        })
-    };
     let resolver = Arc::new(SsrfResolver {
         policy: Arc::clone(policy),
     });
     Client::builder()
-        .redirect(redirect_policy)
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(resolver)
         .no_proxy()
         .build()
@@ -531,9 +525,7 @@ async fn do_request(lua: &Lua, ctx: &Ctx<'_>, call: Call<'_>) -> mlua::Result<Ta
         return Ok(res);
     }
 
-    let resp = ctx
-        .client
-        .execute(req)
+    let resp = redirect::execute(ctx.client, ctx.policy, req)
         .await
         .map_err(|e| Error::runtime(format!("lur.http: {e}")))?;
     let raw = read_response(resp, ctx.max_body).await?;

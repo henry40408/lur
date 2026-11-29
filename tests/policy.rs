@@ -158,6 +158,15 @@ fn private_ip_ranges_are_detected() {
         "64:ff9b::a9fe:a9fe",
         "2002:7f00:1::",
         "2002:a9fe:a9fe::1",
+        // Azure WireServer, a public-range address that serves VM credentials.
+        "168.63.129.16",
+        "::ffff:168.63.129.16",
+        "64:ff9b::168.63.129.16",
+        "2002:a83f:8110::",
+        // SIIT `::ffff:0:0:0/96`.
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:168.63.129.16",
     ] {
         assert!(
             Policy::is_private_ip(s.parse::<IpAddr>().unwrap()),
@@ -177,6 +186,9 @@ fn private_ip_ranges_are_detected() {
         "::ffff:8.8.8.8",
         "64:ff9b::808:808",
         "2002:808:808::1",
+        "168.63.129.15",
+        "168.63.129.17",
+        "::ffff:0:808:808",
     ] {
         assert!(
             !Policy::is_private_ip(s.parse::<IpAddr>().unwrap()),

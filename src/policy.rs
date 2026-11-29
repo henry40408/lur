@@ -256,8 +256,8 @@ impl Policy {
     /// This is a curated list of ranges that lead to the local host, internal
     /// networks, or cloud metadata services — not the full IANA special-purpose
     /// registry. IPv6 forms that embed an IPv4 address (mapped `::ffff:a.b.c.d`,
-    /// compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are judged
-    /// by the embedded IPv4 address.
+    /// compatible `::a.b.c.d`, SIIT `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96`,
+    /// 6to4 `2002::/16`) are judged by the embedded IPv4 address.
     pub fn is_private_ip(ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => is_private_v4(v4),
@@ -315,6 +315,9 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 0)
         // 198.18.0.0/15 benchmarking, often used as internal space.
         || (a == 198 && b & 0xfe == 18)
+        // Azure WireServer: a public-range address, reachable only from an Azure
+        // VM, that serves the VM's configuration and credentials.
+        || ip == Ipv4Addr::new(168, 63, 129, 16)
         // 224.0.0.0/4 multicast; 240.0.0.0/4 reserved, incl. 255.255.255.255.
         || ip.is_multicast()
         || a >= 240
@@ -340,13 +343,15 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
 }
 
 /// The IPv4 address an IPv6 address stands in for, if any: mapped
-/// `::ffff:0:0/96`, compatible `::/96`, NAT64 `64:ff9b::/96`, or 6to4
-/// `2002::/16`. Callers must handle `::` and `::1` first (compatible form).
+/// `::ffff:0:0/96`, compatible `::/96`, SIIT `::ffff:0:0:0/96`, NAT64
+/// `64:ff9b::/96`, or 6to4 `2002::/16`. Callers must handle `::` and `::1`
+/// first (compatible form).
 ///
 /// Teredo (`2001::/32`) is not unwrapped: its client address is obfuscated
 /// and reaching it needs a Teredo relay, not a direct connection.
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let ([0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
+    | [0, 0, 0, 0, 0xffff, 0, hi, lo]
     | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo]
     | [0x2002, hi, lo, ..]) = ip.segments()
     else {
