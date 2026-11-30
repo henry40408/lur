@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796043068192,
+  "lastUpdate": 1796048349102,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11453,6 +11453,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 292710,
             "range": "± 7191",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d4e14f29d5e34619a86f01ae74b1d4be14e487f4",
+          "message": "fix(storage): stop Postgres statements when their call is cancelled (#273)\n\nA cancelled call, one that lost a lur.async.race or ran out of time, left\nits statement running on a pooled connection. The connection stayed in use\nuntil the statement ended, so enough of them left none free, and the\nstatement could commit long after the call had gone.\n\n- A release that takes longer than a second closes the connection.\n- Every connection sets client_connection_check_interval to 100 ms, so the\n  server stops the statement of a closed connection. Where the server\n  refuses the setting, the release waits as before.\n- Cancelling a statement inside db.tx rolls the whole transaction back, as\n  on SQLite.\n\nAn autocommit statement that ends within about a second of being cancelled\nstill commits. A statement that turns the check off, or waits where the\nserver does not look, runs on outside the pool's limit.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T22:12:14+08:00",
+          "tree_id": "763c390826fc94a6eb0884a3b775ca2f3b8787d8",
+          "url": "https://github.com/henry40408/lur/commit/d4e14f29d5e34619a86f01ae74b1d4be14e487f4"
+        },
+        "date": 1796048347924,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 279392,
+            "range": "± 2484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4039,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 147379,
+            "range": "± 879",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16098096,
+            "range": "± 164621",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2551105,
+            "range": "± 12484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1416884,
+            "range": "± 11662",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1643586,
+            "range": "± 81621",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2151664,
+            "range": "± 30665",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1086010,
+            "range": "± 34795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1272455,
+            "range": "± 21133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 9134,
+            "range": "± 60",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9619,
+            "range": "± 85",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12775,
+            "range": "± 293",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 242484,
+            "range": "± 3850",
             "unit": "ns/iter"
           }
         ]
