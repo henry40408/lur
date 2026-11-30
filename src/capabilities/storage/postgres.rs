@@ -507,7 +507,7 @@ impl PgBackend {
             .await
             .map_err(|e| Error::runtime(format!("lur.db.tx: begin: {e}")))?;
         Ok(PgTransaction {
-            tx: tokio::sync::Mutex::new(Some(tx)),
+            slot: tokio::sync::Mutex::new(Slot::Open(tx)),
             failure: std::sync::Mutex::new(None),
         })
     }
@@ -610,9 +610,35 @@ async fn write_updated(
 /// Write transaction; calls after commit/rollback error. Dropping it (e.g. on
 /// cancellation) rolls back via sqlx.
 pub(crate) struct PgTransaction {
-    tx: tokio::sync::Mutex<Option<sqlx::Transaction<'static, Postgres>>>,
+    slot: tokio::sync::Mutex<Slot>,
     /// The statement failure that may have aborted the transaction.
     failure: std::sync::Mutex<Option<Failure>>,
+}
+
+/// How far a `PgTransaction` has come.
+enum Slot {
+    Open(sqlx::Transaction<'static, Postgres>),
+    /// A statement took the transaction and never gave it back: the script cancelled it, and
+    /// dropping the transaction rolled it back.
+    Cancelled,
+    Finished,
+}
+
+impl Slot {
+    /// Take the transaction for a statement, to be put back once that has ended.
+    fn start_statement(&mut self) -> mlua::Result<sqlx::Transaction<'static, Postgres>> {
+        if matches!(self, Slot::Finished) {
+            return Err(Error::runtime("lur.db.tx: transaction already finished"));
+        }
+        match std::mem::replace(self, Slot::Cancelled) {
+            Slot::Open(tx) => Ok(tx),
+            _ => Err(cancelled()),
+        }
+    }
+}
+
+fn cancelled() -> Error {
+    Error::runtime("lur.db.tx: transaction rolled back because a statement in it was cancelled")
 }
 
 struct Failure {
@@ -667,11 +693,11 @@ impl PgTransaction {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<super::ExecResult> {
-        let mut guard = self.tx.lock().await;
-        let tx = guard
-            .as_mut()
-            .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let outcome = script_query(&sql, &params)?.execute(&mut **tx).await;
+        let mut slot = self.slot.lock().await;
+        let query = script_query(&sql, &params)?;
+        let mut tx = slot.start_statement()?;
+        let outcome = query.execute(&mut *tx).await;
+        *slot = Slot::Open(tx);
         let res = self.track("lur.db.tx exec", outcome)?;
         Ok(super::ExecResult {
             rows_affected: res.rows_affected(),
@@ -685,11 +711,11 @@ impl PgTransaction {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<Table> {
-        let mut guard = self.tx.lock().await;
-        let tx = guard
-            .as_mut()
-            .ok_or_else(|| Error::runtime("lur.db.tx: transaction already finished"))?;
-        let outcome = script_query(&sql, &params)?.fetch_all(&mut **tx).await;
+        let mut slot = self.slot.lock().await;
+        let query = script_query(&sql, &params)?;
+        let mut tx = slot.start_statement()?;
+        let outcome = query.fetch_all(&mut *tx).await;
+        *slot = Slot::Open(tx);
         let rows = self.track("lur.db.tx query", outcome)?;
         let out = lua.create_table()?;
         for (i, row) in rows.iter().enumerate() {
@@ -699,23 +725,28 @@ impl PgTransaction {
     }
 
     pub(crate) async fn commit(&self) -> mlua::Result<()> {
-        let mut guard = self.tx.lock().await;
-        if let Some(mut tx) = guard.take() {
-            // An error from here on drops `tx`, which rolls back.
-            let failure = self.failure_slot().take();
-            if let Some(failure) = failure {
-                ensure_committable(&mut tx, &failure.message).await?;
-            }
-            tx.commit()
-                .await
-                .map_err(|e| map_pg_error("lur.db.tx: commit", &e))?;
+        let mut slot = self.slot.lock().await;
+        match std::mem::replace(&mut *slot, Slot::Finished) {
+            Slot::Open(tx) => self.commit_open(tx).await,
+            Slot::Cancelled => Err(cancelled()),
+            Slot::Finished => Ok(()),
         }
-        Ok(())
+    }
+
+    async fn commit_open(&self, mut tx: sqlx::Transaction<'static, Postgres>) -> mlua::Result<()> {
+        // An error from here on drops `tx`, which rolls back.
+        let failure = self.failure_slot().take();
+        if let Some(failure) = failure {
+            ensure_committable(&mut tx, &failure.message).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_error("lur.db.tx: commit", &e))
     }
 
     pub(crate) async fn rollback(&self) {
-        let mut guard = self.tx.lock().await;
-        if let Some(tx) = guard.take() {
+        let mut slot = self.slot.lock().await;
+        if let Slot::Open(tx) = std::mem::replace(&mut *slot, Slot::Finished) {
             let _ = tx.rollback().await;
         }
     }

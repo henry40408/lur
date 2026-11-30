@@ -739,9 +739,11 @@ end, { foreign_keys = false })
 assert(#lur.db.query("SELECT author FROM book") == 1)
 ```
 
-On SQLite, a cancelled call commits nothing more, and `lur` interrupts a statement that is
-working through rows. So a time limit also stops a runaway write from holding the database.
-Cancelling a statement inside a `db.tx` rolls the whole transaction back.
+Cancelling a statement inside a `db.tx` rolls the whole transaction back. On SQLite, a
+cancelled call commits nothing more, and `lur` interrupts a statement that is working through
+rows. So a time limit also stops a runaway write from holding the database. On Postgres, a
+statement outside a transaction may still commit if it ends within about a second (see the
+[README](../README.md) for the details).
 
 ```lua
 lur.db.exec("CREATE TABLE ticks (i INTEGER)")
