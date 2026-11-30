@@ -677,22 +677,34 @@ native to the backend.
   `RAISE(ROLLBACK, …)`, a full disk). Later statements in that `db.tx` then fail, and so does
   `db.tx` even if the callback caught the error:
   `lur.db.tx: SQLite rolled the transaction back after an earlier error (…)`.
-- **On SQLite, a cancelled call commits nothing more**, whether it lost a `lur.async.race` or
-  ran out of time. A statement that has not committed never does, and `lur` interrupts one
-  that is working through rows. A statement that had already committed keeps its effect. A
-  cancelled `db.tx` or `kv.update` rolls back. Cancelling a `tx.exec` or `tx.query` that is
-  under way rolls the whole transaction back, even if the callback carries on: later
-  statements fail, and so does `db.tx`, with
+- **A call is cancelled** when it runs out of time, or when a `lur.async` combinator drops it
+  because the result is already settled (the loser of a `race`, say, or the siblings of a
+  failure in `all`). A cancelled `db.tx` or `kv.update` rolls back (on Postgres, unless its
+  `COMMIT` was already under way). Cancelling a `tx.exec` or `tx.query` that is under way
+  rolls the whole transaction back, even if the callback carries on: later statements fail,
+  and so does `db.tx`, with
   `lur.db.tx: transaction rolled back because a statement in it was cancelled`.
+- **On SQLite, a cancelled call commits nothing more.** A statement that has not committed
+  never does, and `lur` interrupts one that is working through rows. A statement that had
+  already committed keeps its effect.
+- **On Postgres, a cancelled statement outside a transaction may still commit** if it ends
+  within about a second. After that `lur` closes its connection, and the server stops the
+  statement, logging `FATAL: connection to client lost`. For that `lur` sets
+  `client_connection_check_interval` to 100 ms, whatever the `--db` URL says. A statement
+  that turns the setting off, or that waits where the server does not check (a `COMMIT`
+  waiting for a synchronous standby), runs on beyond the pool's size and may commit later.
+  Where the server cannot check at all (before PostgreSQL 14, PostgreSQL 14 on most systems
+  other than Linux, Windows), the connection instead stays in use until the statement ends.
+  For a write that a cancelled call must not leave behind, use `db.tx`.
 - **A Postgres connection's state lasts one call.** Settings (`SET`, `set_config`), the
   role, temporary tables, session advisory locks, `LISTEN`, cursors held open and statements
   made with `PREPARE` are for the `exec`/`query` call that made them, or for the `db.tx` they
   were made in. To use them, do so in one `db.tx`. `lur` resets the connection just after
   that returns, so a lock can stay held for a moment longer. Settings given in the `--db` URL
-  stay. The reset leaves a custom setting (`my.name`) defined with an empty value, a seed set
-  with `setseed`, and whatever extensions or procedural languages keep for a session.
-  `PREPARE`, `DEALLOCATE` and `DISCARD ALL` cost the connection, which is replaced. Behind a
-  connection pooler, use session mode.
+  stay, except `client_connection_check_interval` (above). The reset leaves a custom setting
+  (`my.name`) defined with an empty value, a seed set with `setseed`, and whatever extensions
+  or procedural languages keep for a session. `PREPARE`, `DEALLOCATE` and `DISCARD ALL` cost
+  the connection, which is replaced. Behind a connection pooler, use session mode.
 - **A Postgres connection is checked before use only after a second of idling.** One that the
   server drops sooner (a restart, `pg_terminate_backend`) fails the next call that gets it.
 - **`db.tx` stays `SERIALIZABLE`.** It takes its snapshot as it starts, so Postgres refuses

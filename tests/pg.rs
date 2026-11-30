@@ -419,6 +419,91 @@ end
     .expect("startup settings survive the reset");
 }
 
+/// Lua: `drop_after(ms, f)` cancels `f` once `ms` have passed.
+const DROP_AFTER: &str = "local function drop_after(ms, f) \
+     lur.async.race({ f, function() lur.async.sleep(ms) end }) end\n";
+
+// More dropped calls than the pool holds, each on a statement far longer than the test.
+#[test]
+fn pg_a_dropped_call_frees_its_connection_and_stops_its_statement() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_dropped");
+    rt.run(&format!(
+        r"{DROP_AFTER}
+local db = lur.db
+db.exec('DROP TABLE IF EXISTS {t}')
+db.exec('CREATE TABLE {t} (x BIGINT)')
+drop_after(100, function() db.exec('INSERT INTO {t} SELECT 1 FROM pg_sleep(60)') end)
+for _ = 1, 12 do
+  drop_after(100, function() db.query('SELECT pg_sleep(60)::text /* {t} */') end)
+end
+local running = [[SELECT count(*) AS n FROM pg_stat_activity
+  WHERE state = 'active' AND query LIKE '%{t}%' AND pid <> pg_backend_pid()]]
+local waited = 0
+while db.query(running)[1].n > 0 do
+  assert(waited < 500, 'the server stops the statements')
+  waited = waited + 1
+  lur.async.sleep(10)
+end
+assert(db.query('SELECT count(*) AS n FROM {t}')[1].n == 0, 'the write was stopped')
+db.exec('DROP TABLE {t}')
+"
+    ))
+    .expect("a dropped call is cleaned up");
+}
+
+#[test]
+fn pg_cancelling_a_statement_rolls_its_tx_back() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_tx_cancel");
+    rt.run(&format!(
+        r"{DROP_AFTER}
+local db = lur.db
+db.exec('DROP TABLE IF EXISTS {t}')
+db.exec('CREATE TABLE {t} (x BIGINT)')
+local why = 'transaction rolled back because a statement in it was cancelled'
+local function refused(ok, err) assert(not ok and tostring(err):find(why, 1, true), tostring(err)) end
+refused(pcall(db.tx, function(tx)
+  tx.exec('INSERT INTO {t} VALUES (1)')
+  drop_after(100, function() tx.exec('INSERT INTO {t} SELECT 2 FROM pg_sleep(10)') end)
+  refused(pcall(tx.exec, 'INSERT INTO {t} VALUES (3)'))
+  refused(pcall(tx.query, 'SELECT 1 AS n'))
+end))
+refused(pcall(db.tx, function(tx)
+  tx.exec('INSERT INTO {t} VALUES (4)')
+  drop_after(100, function() tx.query('SELECT pg_sleep(10)::text') end)
+end))
+assert(db.query('SELECT count(*) AS n FROM {t}')[1].n == 0, 'nothing is kept')
+db.exec('DROP TABLE {t}')
+"
+    ))
+    .expect("a cancelled statement ends its transaction");
+}
+
+#[test]
+fn pg_the_server_watches_for_a_vanished_client() {
+    let Some(config) = pg_config() else { return };
+    let url = pg_test_url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    // `lur`'s interval wins over the URL's.
+    let url = format!("{url}{separator}options[client_connection_check_interval]=0");
+    let rt = Runtime::with_config(RuntimeConfig {
+        db_path: Some(url.into()),
+        ..config
+    })
+    .expect("runtime builds");
+    rt.run(
+        r#"
+for call = 1, 30 do
+  local row = lur.db.query("SELECT current_setting('client_connection_check_interval') AS v")[1]
+  assert(row.v == '100ms', call .. ': ' .. row.v)
+  lur.db.exec('SET client_connection_check_interval = 0')
+end
+"#,
+    )
+    .expect("every call starts watched");
+}
+
 #[test]
 fn pg_tx_isolation_cannot_be_lowered() {
     let Some(rt) = pg_runtime() else { return };

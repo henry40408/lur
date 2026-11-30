@@ -398,6 +398,17 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - **Invariant: a connection's session lasts one call.** The pool resets every connection it
   gets back, and pings only those idle for a while, so one lost sooner fails one call
   (`storage/postgres/session.rs`); build pools with `session::pool_options`.
+- **A connection left busy is closed.** A dropped call returns its connection while the
+  statement still runs. A release that outlasts a limit closes it, and
+  `client_connection_check_interval`, set on every connection over any configured value,
+  makes the server stop the statement. So an autocommit statement that ends within the limit
+  still commits. Where the server rejects the setting, the release waits, since closing would
+  leave a backend running outside the pool's limit. Known limit: a statement that turns the
+  setting off, or waits where the server does not check, does run on outside that limit.
+  Rejected: closing on every drop, which needs a guard at each call site and reconnects even
+  after a quick statement; a cancel request or `pg_cancel_backend`, which need the backend
+  key or process id `sqlx` hides; wrapping autocommit statements in a transaction, two more
+  round trips each.
 - **Aborted transactions:** Postgres answers `COMMIT` of an aborted transaction with a silent
   rollback. After a failed statement, `db.tx` runs a probe first and raises if the server
   refuses it; a transaction recovered through a savepoint commits.
@@ -420,6 +431,10 @@ mid-body, the connection is never reused mid-transaction (on Postgres it would s
 idle-in-transaction holding locks): the SQLite pool stops what it is running and closes it,
 which rolls back, and dropping the Postgres `Transaction` queues a ROLLBACK. Explicit
 commit/rollback consumes the transaction.
+
+A statement cancelled inside a transaction the script still holds ends that transaction on
+both backends: SQLite sees at the next call that the statement never reported back, and a
+Postgres statement takes the transaction with it, handing it back only once it has ended.
 
 **Rationale.**
 
