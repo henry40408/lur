@@ -395,6 +395,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - **Invariant: only `lur` begins and ends transactions.** `script_query` refuses SQL whose
   first words would (`storage/postgres/statement.rs`); the extended protocol carries one
   statement per call, so no later one can follow.
+- **Invariant: a connection's session lasts one call.** The pool resets every connection it
+  gets back, and pings only those idle for a while, so one lost sooner fails one call
+  (`storage/postgres/session.rs`); build pools with `session::pool_options`.
 - **Aborted transactions:** Postgres answers `COMMIT` of an aborted transaction with a silent
   rollback. After a failed statement, `db.tx` runs a probe first and raises if the server
   refuses it; a transaction recovered through a savepoint commits.
@@ -403,7 +406,8 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   `40001`, surfaced with a stable, locale-independent message (`map_pg_error`) rather than
   retried, since the body may have had side effects. The abort hits an in-transaction
   statement about as often as `COMMIT` (~50/50) — don't assume commit-only. No
-  `retry_busy`/`busy_timeout` layer.
+  `retry_busy`/`busy_timeout` layer. `db.tx` opens with a `SELECT`, which fixes the level
+  (and takes the snapshot) before the script runs.
 - **Trusted URL:** the `--db` URL comes from the operator, not scripts, so it's exempt from
   the net allowlist and SSRF guard (as the SQLite path is exempt from `lur.fs`).
 

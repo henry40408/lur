@@ -851,6 +851,8 @@ busy-retry numbers) are in the [README](../README.md#lurdb).
 - **Postgres parameter types**: a value is sent as its Lua type: a string as `text`
   (`bytea` if not valid UTF-8) and `nil`/`lur.null` as `text`. Cast where the target
   needs another type, e.g. `$1::jsonb` or `$1::bigint`.
+- **A Postgres connection's state lasts one call**: `SET`, temporary tables and advisory
+  locks are for that call, or the `db.tx` that made them.
 - **A failed statement aborts a Postgres transaction**: `db.tx` raises even if the
   callback caught the error, unless it rolled back to a `SAVEPOINT`.
 - **Postgres row types**: only integers, floats and text/bytea types map to Lua; anything
