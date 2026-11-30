@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795977239736,
+  "lastUpdate": 1796043068192,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11345,6 +11345,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 382889,
             "range": "± 1122",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f573e65aed60fb477d0335e7621ccc2553cab5f8",
+          "message": "fix(storage): reset the Postgres session between calls and keep db.tx serializable (#272)\n\nA pooled connection kept the settings, role, temporary objects, advisory\nlocks, LISTEN channels, cursors and prepared statements of earlier calls.\nThe pool now resets every connection it gets back, and closes one the reset\ncannot make clean. Only a connection idle for over a second is pinged\nbefore use.\n\ndb.tx opens with a SELECT, so that Postgres refuses to change the\nisolation level afterwards.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T20:46:30+08:00",
+          "tree_id": "3f2574161a80c3dacc3e087293b4629d4215fe9c",
+          "url": "https://github.com/henry40408/lur/commit/f573e65aed60fb477d0335e7621ccc2553cab5f8"
+        },
+        "date": 1796043067193,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 392060,
+            "range": "± 6557",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5686,
+            "range": "± 78",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 183233,
+            "range": "± 1110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21428625,
+            "range": "± 356465",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3417431,
+            "range": "± 22894",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1894893,
+            "range": "± 29010",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1988508,
+            "range": "± 20529",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2173413,
+            "range": "± 37419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1320039,
+            "range": "± 24574",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1581402,
+            "range": "± 34067",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11620,
+            "range": "± 131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12233,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16622,
+            "range": "± 197",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 292710,
+            "range": "± 7191",
             "unit": "ns/iter"
           }
         ]
