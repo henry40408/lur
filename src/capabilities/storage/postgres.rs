@@ -24,13 +24,17 @@
 //! - **Postgres `db.tx`/`kv.update` use `SERIALIZABLE`** because the database may be shared
 //!   with non-lur writers; an advisory lock only serializes cooperating writers. Hence they're
 //!   fallible and never auto-retried (the body may have side effects).
+//! - **A script cannot lower the level of `db.tx`**: the transaction opens with a `SELECT`,
+//!   after which Postgres refuses to change it. Its snapshot is therefore taken at the start.
+//! - **A session lasts one call** (see `session`).
 
+mod session;
 mod statement;
 
 use std::str::FromStr;
 
 use mlua::{Error, Function, Lua, Table, Value};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgPool, PgRow};
 use sqlx::{Column, Postgres, Row, TypeInfo, ValueRef};
 
 use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
@@ -38,6 +42,9 @@ use crate::capabilities::null;
 
 const SERIALIZATION_FAILURE: &str = "40001";
 const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+
+/// Opens `db.tx`. The `SELECT` fixes the isolation level before the script runs.
+const BEGIN_SCRIPT_TX: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1";
 
 /// Matched by code: the message is localized, the code isn't.
 fn has_sqlstate(e: &sqlx::Error, sqlstate: &str) -> bool {
@@ -235,7 +242,7 @@ impl PgBackend {
     pub(crate) async fn open(url: &str) -> mlua::Result<Self> {
         let opts = PgConnectOptions::from_str(url)
             .map_err(|e| Error::runtime(format!("lur.db: invalid postgres url: {e}")))?;
-        let pool = PgPoolOptions::new()
+        let pool = session::pool_options()
             .connect_with(opts)
             .await
             .map_err(|e| Error::runtime(format!("lur.db: connecting to postgres: {e}")))?;
@@ -496,7 +503,7 @@ impl PgBackend {
     pub(crate) async fn begin(&self) -> mlua::Result<PgTransaction> {
         let tx = self
             .pool
-            .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .begin_with(BEGIN_SCRIPT_TX)
             .await
             .map_err(|e| Error::runtime(format!("lur.db.tx: begin: {e}")))?;
         Ok(PgTransaction {
@@ -803,7 +810,7 @@ mod tests {
         let Ok(opts) = PgConnectOptions::from_str(&url) else {
             return None;
         };
-        let Ok(pool) = PgPoolOptions::new()
+        let Ok(pool) = session::pool_options()
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(2))
             .connect_with(opts)
@@ -820,6 +827,108 @@ mod tests {
             pool,
             purge: PurgeClock::default(),
         })
+    }
+
+    #[test]
+    fn pg_a_connection_is_reset_and_reused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let Some(backend) = pg_max1().await else {
+                return;
+            };
+            let lua = Lua::new();
+            let backend_pid = || async {
+                let rows = backend
+                    .query(&lua, "SELECT pg_backend_pid() AS pid".to_owned(), vec![])
+                    .await
+                    .unwrap();
+                let row: Table = rows.get(1).unwrap();
+                row.get::<i64>("pid").unwrap()
+            };
+            let first = backend_pid().await;
+
+            backend
+                .exec(&lua, "SET application_name = 'altered'".to_owned(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(backend_pid().await, first, "a reset connection is kept");
+
+            // More statements than the driver caches, one that cannot be prepared, and a
+            // rolled back transaction: none of them is a leftover.
+            for i in 0..120 {
+                let sql = format!("SELECT {i} AS n");
+                backend.query(&lua, sql, vec![]).await.unwrap();
+            }
+            let invalid = "SELECT * FROM lur_no_such_table".to_owned();
+            assert!(backend.query(&lua, invalid, vec![]).await.is_err());
+            let tx = backend.begin().await.unwrap();
+            let sql = "SELECT 1 AS rolled_back".to_owned();
+            tx.query(&lua, sql, vec![]).await.unwrap();
+            tx.rollback().await;
+            assert_eq!(backend_pid().await, first, "statement churn keeps it");
+
+            backend
+                .exec(&lua, "PREPARE kept AS SELECT 1".to_owned(), vec![])
+                .await
+                .unwrap();
+            assert_ne!(backend_pid().await, first, "SQL PREPARE closes it");
+        });
+    }
+
+    #[test]
+    fn pg_deallocating_in_one_call_does_not_fail_a_later_tx() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let Some(backend) = pg_max1().await else {
+                return;
+            };
+            let lua = Lua::new();
+            let sql = "SELECT 1 AS reused".to_owned();
+            for drop in ["DEALLOCATE ALL", "DISCARD ALL"] {
+                backend.query(&lua, sql.clone(), vec![]).await.unwrap();
+                backend.exec(&lua, drop.to_owned(), vec![]).await.unwrap();
+                let tx = backend.begin().await.unwrap();
+                let reused = tx.query(&lua, sql.clone(), vec![]).await;
+                tx.rollback().await;
+                assert!(reused.is_ok(), "after {drop}: {reused:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn pg_a_connection_lost_while_idle_is_replaced() {
+        use sqlx::ConnectOptions;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let Some(backend) = pg_max1().await else {
+                return;
+            };
+            let lua = Lua::new();
+            let sql = "SELECT pg_backend_pid() AS pid".to_owned();
+            let rows = backend.query(&lua, sql.clone(), vec![]).await.unwrap();
+            let pid: i64 = rows.get::<Table>(1).unwrap().get("pid").unwrap();
+
+            let mut other = backend.pool.connect_options().connect().await.unwrap();
+            sqlx::query("SELECT pg_terminate_backend($1::int)")
+                .bind(pid)
+                .execute(&mut other)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let replaced = backend.query(&lua, sql, vec![]).await;
+            assert!(replaced.is_ok(), "{replaced:?}");
+        });
     }
 
     // Dropping an unfinished tx rolls back before the connection is reused.

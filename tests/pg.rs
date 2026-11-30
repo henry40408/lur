@@ -326,6 +326,128 @@ lur.db.exec('DROP TABLE {t}')
     .expect("transaction statements are refused");
 }
 
+// A connection returns to the pool only after its reset, so many calls reach every one of
+// them. The advisory lock key and the channel are unique to this test.
+#[test]
+fn pg_session_state_does_not_outlive_a_call() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_session");
+    rt.run(&format!(
+        r#"
+local db = lur.db
+db.exec('DROP TABLE IF EXISTS {t}')
+db.exec('CREATE TABLE {t} (x BIGINT)')
+for _ = 1, 3 do
+  db.exec("SET application_name = 'left_behind'")
+  db.exec('SET search_path = pg_catalog')
+  db.exec('SET default_transaction_read_only = on')
+  db.query("SELECT set_config('statement_timeout', '1234ms', false)")
+  db.exec('CREATE TEMPORARY TABLE {t}_temp (x INT)')
+  db.query('SELECT pg_advisory_lock(7301450)::text')
+  db.exec('LISTEN {t}_channel')
+  db.exec('PREPARE {t}_plan AS SELECT 1')
+  db.tx(function(tx) tx.exec("SET application_name = 'left_in_tx'") end)
+end
+local untouched = [[SELECT (
+  current_setting('application_name') NOT LIKE 'left%'
+  AND current_setting('search_path') <> 'pg_catalog'
+  AND current_setting('statement_timeout') <> '1234ms'
+  AND to_regclass('pg_temp.{t}_temp') IS NULL
+  AND NOT EXISTS (SELECT FROM pg_listening_channels())
+  AND NOT EXISTS (SELECT FROM pg_prepared_statements WHERE from_sql))::int AS ok]]
+-- Each answer is about the connection that gives it.
+for i = 1, 40 do
+  assert(db.query(untouched)[1].ok == 1, 'call ' .. i)
+  db.exec('INSERT INTO {t} VALUES (1)')
+end
+local held = [[SELECT count(*) AS n FROM pg_locks
+  WHERE locktype = 'advisory' AND objid = 7301450]]
+local waited = 0
+while db.query(held)[1].n > 0 do
+  assert(waited < 200, 'the advisory lock is released')
+  waited = waited + 1
+  lur.async.sleep(10)
+end
+db.exec('DROP TABLE {t}')
+"#
+    ))
+    .expect("a call leaves no session state");
+}
+
+#[test]
+fn pg_session_state_lasts_within_a_tx() {
+    let Some(rt) = pg_runtime() else { return };
+    let t = unique("pg_tx_session");
+    rt.run(&format!(
+        r"
+lur.db.tx(function(tx)
+  tx.exec('CREATE TEMPORARY TABLE {t} (x BIGINT)')
+  tx.exec('INSERT INTO {t} VALUES (1)')
+  tx.exec('PREPARE {t}_plan AS SELECT 2')
+  assert(#tx.query('SELECT x FROM {t}') == 1)
+  tx.exec('EXECUTE {t}_plan')
+end)
+"
+    ))
+    .expect("one transaction keeps its session");
+}
+
+#[test]
+fn pg_reset_keeps_the_settings_from_the_url() {
+    let Some(config) = pg_config() else { return };
+    let url = pg_test_url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}application_name=from_url&options[work_mem]=7MB");
+    let rt = Runtime::with_config(RuntimeConfig {
+        db_path: Some(url.into()),
+        ..config
+    })
+    .expect("runtime builds");
+    rt.run(
+        r#"
+for _ = 1, 30 do
+  lur.db.exec("SET application_name = 'changed'")
+  lur.db.exec("SET work_mem = '9MB'")
+  local row = lur.db.query([[SELECT current_setting('application_name') AS app,
+    current_setting('work_mem') AS mem, current_setting('TimeZone') AS zone]])[1]
+  assert(row.app == 'from_url', row.app)
+  assert(row.mem == '7MB', row.mem)
+  assert(row.zone == 'UTC', row.zone)
+end
+"#,
+    )
+    .expect("startup settings survive the reset");
+}
+
+#[test]
+fn pg_tx_isolation_cannot_be_lowered() {
+    let Some(rt) = pg_runtime() else { return };
+    rt.run(
+        r#"
+local attempts = {
+  { 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED' },
+  { "SET transaction_isolation = 'read committed'" },
+  { 'SET LOCAL "transaction_isolation" = \'repeatable read\'' },
+  { "SELECT set_config('transaction_isolation', 'read committed', true)" },
+  { 'SAVEPOINT s', 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED' },
+  { 'SAVEPOINT s', 'RELEASE s', 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED' },
+}
+for i, statements in ipairs(attempts) do
+  local ok, err = pcall(lur.db.tx, function(tx)
+    for _, sql in ipairs(statements) do tx.exec(sql) end
+  end)
+  assert(not ok, i .. ': must be refused')
+  assert(tostring(err):find('SET TRANSACTION ISOLATION LEVEL must', 1, true), i .. ': ' .. tostring(err))
+end
+lur.db.tx(function(tx)
+  local level = tx.query("SELECT current_setting('transaction_isolation') AS v")[1].v
+  assert(level == 'serializable', level)
+end)
+"#,
+    )
+    .expect("db.tx stays serializable");
+}
+
 /// A retry loop matching the stable 40001 message must still see it.
 #[test]
 fn pg_tx_keeps_the_40001_message_when_the_callback_caught_it() {

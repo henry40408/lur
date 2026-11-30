@@ -684,6 +684,21 @@ native to the backend.
   under way rolls the whole transaction back, even if the callback carries on: later
   statements fail, and so does `db.tx`, with
   `lur.db.tx: transaction rolled back because a statement in it was cancelled`.
+- **A Postgres connection's state lasts one call.** Settings (`SET`, `set_config`), the
+  role, temporary tables, session advisory locks, `LISTEN`, cursors held open and statements
+  made with `PREPARE` are for the `exec`/`query` call that made them, or for the `db.tx` they
+  were made in. To use them, do so in one `db.tx`. `lur` resets the connection just after
+  that returns, so a lock can stay held for a moment longer. Settings given in the `--db` URL
+  stay. The reset leaves a custom setting (`my.name`) defined with an empty value, a seed set
+  with `setseed`, and whatever extensions or procedural languages keep for a session.
+  `PREPARE`, `DEALLOCATE` and `DISCARD ALL` cost the connection, which is replaced. Behind a
+  connection pooler, use session mode.
+- **A Postgres connection is checked before use only after a second of idling.** One that the
+  server drops sooner (a restart, `pg_terminate_backend`) fails the next call that gets it.
+- **`db.tx` stays `SERIALIZABLE`.** It takes its snapshot as it starts, so Postgres refuses
+  `SET TRANSACTION` with another isolation level, `DEFERRABLE`, `SNAPSHOT`, or `READ WRITE`
+  where the default is read-only. A `LOCK TABLE` at its start therefore does not show it what
+  was committed while it waited for the lock; updating such a row raises `SQLSTATE 40001`.
 - **A failed statement aborts a Postgres transaction**, even when the callback catches the
   error with `pcall`: later statements fail too, and if the callback still returns, `db.tx`
   raises `lur.db.tx: transaction was aborted by an earlier error and rolled back (…)`. Both
