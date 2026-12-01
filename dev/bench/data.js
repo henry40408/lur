@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796048349102,
+  "lastUpdate": 1796142707205,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11561,6 +11561,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 242484,
             "range": "± 3850",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e66a28c72d16c67b7d74d827b6ceb664e27bba1",
+          "message": "fix(config): tighten config discovery, ~ expansion and net rules (#274)\n\n- HOME and XDG_CONFIG_HOME are used only when they hold an absolute path,\n  so neither can select a config in the working directory. A config path\n  with ~ fails startup when HOME holds no such path.\n- A leading ~ followed by repeated slashes stays under HOME.\n- A net rule that cannot mean what it says (a bad port, a URL or path, a\n  partial wildcard, a host that no request URL would report) fails startup.\n  A bad port no longer turns a bracketed rule into \"any port\".\n- lur.env returns nil for a name containing \"=\", where macOS getenv stops.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T00:27:15+08:00",
+          "tree_id": "214254d3373957b917477e7418bdc37153913520",
+          "url": "https://github.com/henry40408/lur/commit/5e66a28c72d16c67b7d74d827b6ceb664e27bba1"
+        },
+        "date": 1796142706329,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 240452,
+            "range": "± 5055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3609,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 321451,
+            "range": "± 1773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15928202,
+            "range": "± 56250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2445882,
+            "range": "± 24981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1443713,
+            "range": "± 4865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1503009,
+            "range": "± 8567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2199301,
+            "range": "± 37960",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1289253,
+            "range": "± 10745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1629044,
+            "range": "± 11968",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8777,
+            "range": "± 142",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9364,
+            "range": "± 151",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 13547,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 386246,
+            "range": "± 2466",
             "unit": "ns/iter"
           }
         ]
