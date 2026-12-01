@@ -170,7 +170,9 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   then opens the file beneath that root's `cap-std` directory handle, so a symlink swapped in
   after the check cannot lead out of the root. A file root's handle is on the parent
   directory, which also holds files outside the grant, so opening a file root follows no
-  symlink.
+  symlink. Known limitation: hard links are not detected, so a file linked into a granted
+  place is granted. Rejected: refusing files with more than one link, which also refuses
+  files that are hard-linked on purpose (package stores, deduplicated trees).
 - **`lur.http`** checks every request and redirect hop against the net allowlist, uses a DNS
   resolver rejecting loopback/private/link-local IPs unless `--allow-private` (SSRF guard),
   caps a call at 10 requests (redirects included) and the buffered body (`--max-http-body`),
@@ -181,7 +183,8 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   proxy the name is resolved remotely and bypasses the resolver.
 - **`lur.env`** returns `nil` for both denied and unset, so it isn't an existence oracle.
   `Policy::allows_env` refuses any name containing `=`, even under allow-all: macOS
-  `getenv` stops there and would read a variable other than the one granted.
+  `getenv` stops there and would read a variable other than the one granted. Under strict,
+  an allowlist entry containing `=` is a startup error.
 - **Net rules** are validated when the policy is built, not when a request is made. A rule
   that cannot be read, or whose host `url::Host::parse` would spell differently, letter case
   aside (so no request could match it), fails startup instead of widening or doing nothing.
@@ -851,6 +854,11 @@ allowlists are the union of config and flag grants.
 config and for expanding `~` in it: a relative base would let whoever can write the working
 directory choose the policy. A `~` with no usable `HOME` is a startup error rather than a
 literal path.
+
+`Config::parse` refuses a known `[allow]` key of the wrong type, because dropping it would
+hide the mistake, and a relative fs path, which would grant a different place in each
+working directory. Flag paths are relative to the working directory, as the user typing
+them expects.
 
 ## Tests & CI
 

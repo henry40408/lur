@@ -271,6 +271,7 @@ fn build_policy(flags: &CommonFlags, config: &Config) -> Result<Policy, String> 
     let mut policy = Policy::from_roots(&allow.read, &allow.write)
         .map_err(|e| format!("invalid fs allowlist path: {e}"))?
         .with_env(allow.env)
+        .map_err(|e| e.to_string())?
         .with_net(allow.net)
         .map_err(|e| e.to_string())?;
     if flags.allow_private {

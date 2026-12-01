@@ -230,6 +230,13 @@ pub struct NetRuleError {
     reason: String,
 }
 
+/// Carries only the part before `=`: the rest is likely the variable's value.
+#[derive(Debug, Error)]
+#[error("invalid env allowlist name `{name}=...`: pass the name only, without `=`")]
+pub struct EnvNameError {
+    name: String,
+}
+
 #[derive(Debug, Error)]
 pub enum PolicyError {
     /// Resolved, but outside every granted root.
@@ -269,10 +276,16 @@ impl Policy {
         })
     }
 
-    /// Replaces the env allowlist.
-    pub fn with_env(mut self, names: Vec<String>) -> Self {
+    /// Replaces the env allowlist. A name containing `=` could never be read,
+    /// so it is an error.
+    pub fn with_env(mut self, names: Vec<String>) -> Result<Self, EnvNameError> {
+        if let Some((name, _)) = names.iter().find_map(|name| name.split_once('=')) {
+            return Err(EnvNameError {
+                name: name.to_string(),
+            });
+        }
         self.env_allow = names;
-        self
+        Ok(self)
     }
 
     pub fn allow_all_env(mut self) -> Self {
@@ -730,9 +743,17 @@ mod tests {
 
     #[test]
     fn env_names_containing_equals_are_never_allowed() {
-        let listed = Policy::strict().with_env(vec!["NAME=x".to_string()]);
-        assert!(!listed.allows_env("NAME=x"));
         assert!(!Policy::strict().allow_all_env().allows_env("NAME="));
+    }
+
+    #[test]
+    fn an_env_rule_containing_equals_is_refused_without_echoing_the_value() {
+        let names = vec!["OK".to_string(), "NAME=secret=x".to_string()];
+        let error = Policy::strict().with_env(names).expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "invalid env allowlist name `NAME=...`: pass the name only, without `=`"
+        );
     }
 
     #[test]

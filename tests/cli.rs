@@ -395,6 +395,96 @@ fn invalid_net_rule_exits_two() {
 }
 
 #[test]
+fn relative_fs_flag_resolves_against_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/f.txt"), b"granted").unwrap();
+
+    lur()
+        .current_dir(dir.path())
+        .arg("--no-config")
+        .arg("--allow-fs-read")
+        .arg("./data")
+        .arg(fixture("read_arg.lua"))
+        .arg("data/f.txt")
+        .assert()
+        .code(0)
+        .stdout(predicate::eq("granted"));
+}
+
+#[test]
+fn relative_path_in_config_exits_two_under_any_profile() {
+    let (dir, cfg) = write_config("[allow]\nfs_read = [\"./data\"]\n");
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    for profile in ["--strict", "--loose"] {
+        lur()
+            .current_dir(dir.path())
+            .arg(profile)
+            .arg("--config")
+            .arg(&cfg)
+            .arg(fixture("ok.lua"))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "allow.fs_read: `./data` is a relative path",
+            ));
+    }
+}
+
+#[test]
+fn wrong_allow_type_in_config_exits_two_under_any_profile() {
+    let (_dir, cfg) = write_config("[allow]\nenv = \"LUR_TEST_VAR\"\n");
+    for profile in ["--strict", "--loose"] {
+        lur()
+            .arg(profile)
+            .arg("--config")
+            .arg(&cfg)
+            .arg(fixture("ok.lua"))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "allow.env must be an array of strings",
+            ));
+    }
+}
+
+#[test]
+fn env_rule_containing_equals_exits_two_without_echoing_the_value() {
+    let refused = || {
+        predicate::str::contains("invalid env allowlist name `LUR_TEST_VAR=...`")
+            .and(predicate::str::contains("hunter2").not())
+    };
+    lur()
+        .arg("--allow-env")
+        .arg("LUR_TEST_VAR=hunter2")
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(2)
+        .stderr(refused());
+
+    let (_dir, cfg) = write_config("[allow]\nenv = [\"LUR_TEST_VAR=hunter2\"]\n");
+    lur()
+        .arg("--config")
+        .arg(&cfg)
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(2)
+        .stderr(refused());
+}
+
+#[test]
+fn loose_profile_does_not_check_env_allowlist_names() {
+    lur()
+        .arg("--loose")
+        .arg("--no-config")
+        .arg("--allow-env")
+        .arg("LUR_TEST_VAR=x")
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(0);
+}
+
+#[test]
 fn max_concurrency_caps_inflight_async_tasks() {
     lur()
         .arg("--max-concurrency")
