@@ -86,10 +86,12 @@ fn env_allowlist_is_exact() {
 
 #[test]
 fn net_allowlist_matches_host_and_port() {
-    let p = Policy::strict().with_net(vec![
-        "api.github.com".to_string(),
-        "10.0.0.5:6379".to_string(),
-    ]);
+    let p = Policy::strict()
+        .with_net(vec![
+            "api.github.com".to_string(),
+            "10.0.0.5:6379".to_string(),
+        ])
+        .unwrap();
     assert!(p.allows_net("api.github.com", 443));
     assert!(p.allows_net("api.github.com", 80)); // host-only → any port
     assert!(p.allows_net("10.0.0.5", 6379));
@@ -100,7 +102,9 @@ fn net_allowlist_matches_host_and_port() {
 
 #[test]
 fn net_allowlist_matches_ipv6_by_address() {
-    let p = Policy::strict().with_net(vec!["::1".to_string(), "[fd00::5]:6379".to_string()]);
+    let p = Policy::strict()
+        .with_net(vec!["::1".to_string(), "[fd00::5]:6379".to_string()])
+        .unwrap();
     assert!(p.allows_net("[::1]", 80)); // Url::host_str form
     assert!(p.allows_net("::1", 80));
     assert!(p.allows_net("[0:0:0:0:0:0:0:1]", 80)); // same address, other spelling
@@ -108,13 +112,15 @@ fn net_allowlist_matches_ipv6_by_address() {
     assert!(!p.allows_net("[fd00::5]", 5432));
     assert!(!p.allows_net("[::2]", 80));
     // An IPv4 rule does not match its IPv4-mapped IPv6 form, or vice versa.
-    let v4 = Policy::strict().with_net(vec!["127.0.0.1".to_string()]);
+    let v4 = Policy::strict()
+        .with_net(vec!["127.0.0.1".to_string()])
+        .unwrap();
     assert!(!v4.allows_net("[::ffff:7f00:1]", 80));
 }
 
 #[test]
 fn net_wildcard_allows_any_host() {
-    let p = Policy::strict().with_net(vec!["*".to_string()]);
+    let p = Policy::strict().with_net(vec!["*".to_string()]).unwrap();
     assert!(p.allows_net("anything.example", 443));
 }
 

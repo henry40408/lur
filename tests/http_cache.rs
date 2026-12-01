@@ -26,6 +26,7 @@ fn serve(status: u16, extra_headers: &'static [(&'static str, &'static str)]) ->
 fn loopback() -> Policy {
     Policy::strict()
         .with_net(vec!["127.0.0.1".to_string()])
+        .unwrap()
         .allow_private()
 }
 

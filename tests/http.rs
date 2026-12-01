@@ -38,6 +38,7 @@ fn runtime_with(policy: Policy) -> Runtime {
 fn loopback_policy() -> Policy {
     Policy::strict()
         .with_net(vec!["127.0.0.1".to_string()])
+        .unwrap()
         .allow_private()
 }
 
@@ -165,6 +166,7 @@ fn http_denied_when_host_not_allowlisted() {
     let rt = runtime_with(
         Policy::strict()
             .with_net(vec!["example.com".to_string()])
+            .unwrap()
             .allow_private(),
     );
     assert!(
@@ -179,7 +181,11 @@ fn http_private_ip_denied_by_default() {
     let srv = fixed(200, "x");
     let port = srv.port();
     // Allowlisted but private → SSRF guard blocks.
-    let rt = runtime_with(Policy::strict().with_net(vec!["127.0.0.1".to_string()]));
+    let rt = runtime_with(
+        Policy::strict()
+            .with_net(vec!["127.0.0.1".to_string()])
+            .unwrap(),
+    );
     assert!(
         rt.run(&format!("lur.http.get('http://127.0.0.1:{port}/')"))
             .is_err(),
@@ -232,7 +238,7 @@ fn assert_policy_denied(rt: &Runtime, script: &str) {
 #[test]
 fn http_ipv6_loopback_literal_denied_by_default() {
     // IP literals skip the DNS resolver, so url_allowed is the only gate.
-    let rt = runtime_with(Policy::strict().with_net(vec!["*".to_string()]));
+    let rt = runtime_with(Policy::strict().with_net(vec!["*".to_string()]).unwrap());
     for host in ["[::1]", "[::]", "[0:0:0:0:0:0:0:1]"] {
         assert_policy_denied(&rt, &format!("lur.http.get('http://{host}:9/')"));
     }
@@ -242,7 +248,7 @@ fn http_ipv6_loopback_literal_denied_by_default() {
 fn http_ipv4_mapped_ipv6_literal_denied_by_default() {
     let srv = fixed(200, "x");
     let port = srv.port();
-    let rt = runtime_with(Policy::strict().with_net(vec!["*".to_string()]));
+    let rt = runtime_with(Policy::strict().with_net(vec!["*".to_string()]).unwrap());
     for host in [
         "[::ffff:127.0.0.1]",
         "[::ffff:169.254.169.254]",
@@ -268,6 +274,7 @@ fn http_ipv6_allowlist_entry_matches_url_literal() {
         let rt = runtime_with(
             Policy::strict()
                 .with_net(vec![rule.clone()])
+                .unwrap()
                 .allow_private(),
         );
         rt.run(&format!(
@@ -280,7 +287,7 @@ fn http_ipv6_allowlist_entry_matches_url_literal() {
 
 #[test]
 fn http_ipv6_allowlist_entry_still_needs_allow_private() {
-    let rt = runtime_with(Policy::strict().with_net(vec!["::1".to_string()]));
+    let rt = runtime_with(Policy::strict().with_net(vec!["::1".to_string()]).unwrap());
     assert_policy_denied(&rt, "lur.http.get('http://[::1]:9/')");
 }
 
@@ -309,6 +316,7 @@ fn http_redirect_to_ipv6_literal_is_checked() {
     let rt = runtime_with(
         Policy::strict()
             .with_net(vec!["127.0.0.1".to_string(), "::1".to_string()])
+            .unwrap()
             .allow_private(),
     );
     rt.run(&format!(

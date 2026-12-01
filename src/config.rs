@@ -35,6 +35,11 @@ pub enum ConfigError {
     /// Malformed TOML or a bad `default_profile`.
     #[error("invalid config {}: {message}", path.display())]
     Parse { path: PathBuf, message: String },
+    #[error(
+        "cannot expand `~` in config path {}: HOME is unset, empty or relative",
+        path.display()
+    )]
+    NoHome { path: PathBuf },
 }
 
 impl Config {
@@ -93,21 +98,17 @@ impl Config {
     }
 }
 
-/// Expand a leading `~` / `~/…`; unchanged if there is none or `home` is `None`.
-pub fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return path.to_path_buf();
+/// Expand a leading `~` component; a path without one is returned unchanged.
+pub fn expand_tilde(path: &Path, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    // Component-wise, so the remainder of `~//etc` is the relative `etc`, which
+    // `join` keeps under `home`.
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path.to_path_buf());
     };
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if s == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = s.strip_prefix("~/") {
-        return home.join(rest);
-    }
-    path.to_path_buf()
+    let home = home.ok_or_else(|| ConfigError::NoHome {
+        path: path.to_path_buf(),
+    })?;
+    Ok(home.join(rest))
 }
 
 #[cfg(test)]
@@ -151,20 +152,30 @@ mod tests {
 
     #[test]
     fn expand_tilde_resolves_against_home() {
-        let home = PathBuf::from("/home/me");
+        let home = Path::new("/home/me");
+        for (input, expected) in [
+            ("~", "/home/me"),
+            ("~/", "/home/me"),
+            ("~/data", "/home/me/data"),
+            ("~//etc", "/home/me/etc"),
+            ("~///etc", "/home/me/etc"),
+            ("~//", "/home/me"),
+            // Only a whole `~` component is a tilde.
+            ("~other/data", "~other/data"),
+            ("./out", "./out"),
+        ] {
+            let expanded = expand_tilde(Path::new(input), Some(home)).expect(input);
+            assert_eq!(expanded, Path::new(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn expand_tilde_needs_a_home_only_for_a_tilde() {
+        assert!(expand_tilde(Path::new("~/data"), None).is_err());
+        assert!(expand_tilde(Path::new("~"), None).is_err());
         assert_eq!(
-            expand_tilde(Path::new("~/data"), Some(&home)),
-            PathBuf::from("/home/me/data")
-        );
-        assert_eq!(expand_tilde(Path::new("~"), Some(&home)), home);
-        // No tilde, or unknown home → unchanged.
-        assert_eq!(
-            expand_tilde(Path::new("./out"), Some(&home)),
-            PathBuf::from("./out")
-        );
-        assert_eq!(
-            expand_tilde(Path::new("~/data"), None),
-            PathBuf::from("~/data")
+            expand_tilde(Path::new("./out"), None).expect("no tilde"),
+            Path::new("./out")
         );
     }
 }

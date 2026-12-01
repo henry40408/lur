@@ -309,6 +309,91 @@ fn default_location_config_is_discovered_and_no_config_ignores_it() {
         .stdout(predicate::eq("nil"));
 }
 
+/// A working directory that holds configs where an empty or relative
+/// `HOME` / `XDG_CONFIG_HOME` would point.
+fn cwd_with_configs() -> tempfile::TempDir {
+    let cwd = tempfile::tempdir().unwrap();
+    for dir in [".config/lur", "rel/lur"] {
+        let dir = cwd.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), "[allow]\nenv = [\"LUR_TEST_VAR\"]\n").unwrap();
+    }
+    cwd
+}
+
+/// Runs the env fixture in `cwd` and returns what the script saw.
+fn read_var_in(cwd: &Path, vars: &[(&str, &str)]) -> String {
+    let output = lur()
+        .current_dir(cwd)
+        .envs(vars.iter().copied())
+        .arg(fixture("env_read.lua"))
+        .arg("LUR_TEST_VAR")
+        .env("LUR_TEST_VAR", "v")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn config_discovery_ignores_empty_and_relative_base_dirs() {
+    let cwd = cwd_with_configs();
+    for vars in [
+        [("XDG_CONFIG_HOME", ""), ("HOME", "")],
+        [("XDG_CONFIG_HOME", ""), ("HOME", ".")],
+        [("XDG_CONFIG_HOME", "rel"), ("HOME", "")],
+    ] {
+        assert_eq!(read_var_in(cwd.path(), &vars), "nil", "{vars:?}");
+    }
+}
+
+#[test]
+fn relative_xdg_config_home_falls_back_to_home() {
+    let cwd = cwd_with_configs();
+    let home = cwd.path().to_str().unwrap();
+    let vars = [("XDG_CONFIG_HOME", "missing"), ("HOME", home)];
+    assert_eq!(read_var_in(cwd.path(), &vars), "v");
+}
+
+#[test]
+fn tilde_in_config_without_an_absolute_home_exits_two() {
+    let (dir, cfg) = write_config("[allow]\nfs_read = [\"~/data\"]\n");
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    for home in ["", "."] {
+        lur()
+            .current_dir(dir.path())
+            .env("HOME", home)
+            .arg("--config")
+            .arg(&cfg)
+            .arg(fixture("ok.lua"))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("cannot expand `~`"));
+    }
+}
+
+#[test]
+fn invalid_net_rule_exits_two() {
+    lur()
+        .arg("--allow-net")
+        .arg("[::1]:99999")
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "invalid net allowlist rule `[::1]:99999`",
+        ));
+
+    let (_dir, cfg) = write_config("[allow]\nnet = [\"http://example.com\"]\n");
+    lur()
+        .arg("--config")
+        .arg(&cfg)
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("invalid net allowlist rule"));
+}
+
 #[test]
 fn max_concurrency_caps_inflight_async_tasks() {
     lur()
