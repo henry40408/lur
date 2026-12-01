@@ -78,7 +78,9 @@ fn write_to_a_new_file_canonicalizes_its_parent() {
 
 #[test]
 fn env_allowlist_is_exact() {
-    let p = Policy::strict().with_env(vec!["API_KEY".to_string()]);
+    let p = Policy::strict()
+        .with_env(vec!["API_KEY".to_string()])
+        .unwrap();
     assert!(p.allows_env("API_KEY"));
     assert!(!p.allows_env("OTHER"));
     assert!(!Policy::strict().allows_env("API_KEY"));

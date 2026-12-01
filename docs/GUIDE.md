@@ -564,6 +564,8 @@ assert(not ok2 and err2.issues[1].message == "must be <= 10")
   escape either.
 - A symlink put in place of a file granted by name, after startup, is not followed to a file
   the policy does not grant.
+- Hard links are not detected: whoever can write to a granted directory, or to the directory
+  holding a granted file, can make a file outside the grant reachable through one.
 
 ```lua
 lur.fs.write("./note.txt", "hello")
@@ -574,7 +576,8 @@ assert(lur.fs.read("./note.txt") == "hello")
 
 `lur.env(name) → string | nil` (`lur.env` is itself the function). Grant with
 `--allow-env` (or `-A`). It returns `nil` for **both** denied and unset, so it is not an
-oracle. A name containing `=` always reads as `nil`.
+oracle. A name containing `=` always reads as `nil`; listing one in the env allowlist is a
+startup error, except under `loose`, which does not use the allowlists.
 
 ```lua
 assert(lur.env("LUR_GUIDE_DEFINITELY_UNSET") == nil)

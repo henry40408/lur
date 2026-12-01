@@ -17,9 +17,9 @@ pub enum Profile {
 pub struct Config {
     pub default_profile: Option<Profile>,
     pub net: Vec<String>,
-    /// May contain `~`.
+    /// Absolute, or under `~`.
     pub fs_read: Vec<PathBuf>,
-    /// May contain `~`.
+    /// Absolute, or under `~`.
     pub fs_write: Vec<PathBuf>,
     pub env: Vec<String>,
 }
@@ -32,7 +32,7 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    /// Malformed TOML or a bad `default_profile`.
+    /// Malformed TOML, or a value [`Config::parse`] rejects.
     #[error("invalid config {}: {message}", path.display())]
     Parse { path: PathBuf, message: String },
     #[error(
@@ -47,8 +47,8 @@ impl Config {
         Self::default()
     }
 
-    /// Only malformed TOML or a bad `default_profile` errors; unknown keys and
-    /// non-string `[allow]` entries are silently ignored.
+    /// Errors on malformed TOML, a bad `default_profile`, an `[allow]` value of
+    /// the wrong type, or a relative fs path. Unknown keys are ignored.
     pub fn parse(src: &str) -> Result<Self, String> {
         let table: toml::Table = toml::from_str(src).map_err(|e| e.message().to_string())?;
 
@@ -65,24 +65,14 @@ impl Config {
             },
         };
 
-        let allow = table.get("allow").and_then(|v| v.as_table());
-        let strings = |key: &str| -> Vec<String> {
-            allow
-                .and_then(|a| a.get(key))
-                .and_then(|v| v.as_array())
-                .map_or_default(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-        };
+        let allow = allow_table(&table)?;
 
         Ok(Self {
             default_profile,
-            net: strings("net"),
-            fs_read: strings("fs_read").into_iter().map(PathBuf::from).collect(),
-            fs_write: strings("fs_write").into_iter().map(PathBuf::from).collect(),
-            env: strings("env"),
+            net: string_list(allow, "net")?,
+            fs_read: path_list(allow, "fs_read")?,
+            fs_write: path_list(allow, "fs_write")?,
+            env: string_list(allow, "env")?,
         })
     }
 
@@ -96,6 +86,45 @@ impl Config {
             message,
         })
     }
+}
+
+fn allow_table(config: &toml::Table) -> Result<Option<&toml::Table>, String> {
+    let Some(value) = config.get("allow") else {
+        return Ok(None);
+    };
+    value
+        .as_table()
+        .map(Some)
+        .ok_or_else(|| "allow must be a table".to_string())
+}
+
+/// The error leaves the value out: an `env` entry written by mistake may hold a
+/// secret.
+fn string_list(allow: Option<&toml::Table>, key: &str) -> Result<Vec<String>, String> {
+    let Some(value) = allow.and_then(|a| a.get(key)) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+        .ok_or_else(|| format!("allow.{key} must be an array of strings"))
+}
+
+/// A relative path would grant a different place in each working directory.
+fn path_list(allow: Option<&toml::Table>, key: &str) -> Result<Vec<PathBuf>, String> {
+    string_list(allow, key)?
+        .into_iter()
+        .map(|entry| {
+            let path = PathBuf::from(entry);
+            if path.is_absolute() || path.starts_with("~") {
+                return Ok(path);
+            }
+            Err(format!(
+                "allow.{key}: `{}` is a relative path; use an absolute path or `~/...`",
+                path.display()
+            ))
+        })
+        .collect()
 }
 
 /// Expand a leading `~` component; a path without one is returned unchanged.
@@ -122,14 +151,14 @@ mod tests {
              [allow]\n\
              net = [\"api.github.com\", \"10.0.0.5:6379\"]\n\
              fs_read = [\"~/data\"]\n\
-             fs_write = [\"./out\"]\n\
+             fs_write = [\"/srv/out\"]\n\
              env = [\"API_KEY\"]\n",
         )
         .expect("parses");
         assert_eq!(cfg.default_profile, Some(Profile::Loose));
         assert_eq!(cfg.net, vec!["api.github.com", "10.0.0.5:6379"]);
         assert_eq!(cfg.fs_read, vec![PathBuf::from("~/data")]);
-        assert_eq!(cfg.fs_write, vec![PathBuf::from("./out")]);
+        assert_eq!(cfg.fs_write, vec![PathBuf::from("/srv/out")]);
         assert_eq!(cfg.env, vec!["API_KEY"]);
     }
 
@@ -148,6 +177,54 @@ mod tests {
     #[test]
     fn parse_rejects_malformed_toml() {
         assert!(Config::parse("default_profile = ").is_err());
+    }
+
+    #[test]
+    fn parse_rejects_allow_values_of_the_wrong_type() {
+        assert_eq!(
+            Config::parse("allow = [\"x\"]\n"),
+            Err("allow must be a table".to_string())
+        );
+        for key in ["net", "fs_read", "fs_write", "env"] {
+            for value in ["\"/a\"", "1", "{}", "[1]", "[\"/a\", true]", "[[\"/a\"]]"] {
+                let src = format!("[allow]\n{key} = {value}\n");
+                assert_eq!(
+                    Config::parse(&src),
+                    Err(format!("allow.{key} must be an array of strings")),
+                    "{src}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_a_relative_fs_path() {
+        for key in ["fs_read", "fs_write"] {
+            for path in [
+                "",
+                ".",
+                "./out",
+                "out",
+                "../out",
+                "~other/data",
+                "$HOME/data",
+            ] {
+                let src = format!("[allow]\n{key} = [\"/ok\", \"{path}\"]\n");
+                let message = Config::parse(&src).expect_err(&src);
+                assert!(
+                    message.starts_with(&format!("allow.{key}: `{path}` is a relative path")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_keeps_absolute_and_tilde_paths() {
+        let cfg = Config::parse("[allow]\nfs_read = [\"/\", \"~\", \"~/data\"]\nfs_write = []\n")
+            .expect("parses");
+        assert_eq!(cfg.fs_read, ["/", "~", "~/data"].map(PathBuf::from));
+        assert_eq!(cfg.fs_write, Vec::<PathBuf>::new());
     }
 
     #[test]

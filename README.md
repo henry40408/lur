@@ -175,18 +175,23 @@ default_profile = "strict"   # or "loose"
 [allow]
 net      = ["api.github.com", "10.0.0.5:6379"]
 fs_read  = ["~/data", "/var/log"]
-fs_write = ["./out"]
+fs_write = ["~/out"]
 env      = ["API_KEY", "DEBUG"]
 ```
+
+Each `[allow]` value is an array of strings, and each `fs_read` or `fs_write` entry is an
+absolute path, `~`, or a path starting with `~/`. A value of the wrong type or a relative
+path is a startup error under any profile; a relative path given as a flag still resolves
+against the working directory. Unknown keys are ignored.
 
 `XDG_CONFIG_HOME` and `HOME` count only when they hold an absolute path; an empty or
 relative value is ignored, so `lur` never picks up a config from the working directory
 through them.
 
 The profile is last-wins (`--strict`/`--loose`/`-A` override `default_profile`);
-allowlists are additive (config ∪ flags). A leading `~` in config paths expands to `$HOME`;
-when those paths are used (not under `loose`), startup fails if `HOME` holds no absolute
-path.
+allowlists are additive (config ∪ flags). A leading `~` in config paths expands to `$HOME`.
+When the allowlists are used (not under `loose`), startup also fails on an fs path that does
+not exist, on a `~` path if `HOME` holds no absolute path, and on an env name containing `=`.
 
 ### Network rules
 
@@ -567,6 +572,11 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
   escape either.
 - A symlink put in place of a file granted by name, after startup, is not followed to a file
   the policy does not grant.
+- Hard links are not detected. Whoever can write to a granted directory, or to the directory
+  holding a granted file, can put a hard link there to another file on the same filesystem,
+  and `lur.fs` then treats it as granted. Linux limits who may create such a link when
+  `fs.protected_hardlinks` is on, as it is in most distributions, but never stops the
+  file's owner, so a process running as that user can still create one.
 
 #### `lur.http`
 
@@ -618,7 +628,9 @@ Guards:
 #### `lur.env`
 
 `lur.env(name) → string | nil` (`lur.env` is itself the function). `nil` for both denied
-and unset, so it is not an oracle. A name containing `=` always reads as `nil`.
+and unset, so it is not an oracle. A name containing `=` always reads as `nil`; listing one in
+the env allowlist is a startup error, except under `loose`, which does not use the
+allowlists.
 
 ### Storage (requires `--db`)
 
