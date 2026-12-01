@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796142707205,
+  "lastUpdate": 1796143024268,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11669,6 +11669,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 386246,
             "range": "± 2466",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca285000637b380a1039b8265d64c06e3b14a7d7",
+          "message": "fix(fs): follow no symlink when opening a single-file grant (#275)\n\nA grant that names a file is held as a handle on its parent directory,\nwhich also holds files outside the grant. Opening such a root now follows\nno symlink, so the grant stays on the granted name. Directory grants\nbehave as before.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-12-02T00:32:46+08:00",
+          "tree_id": "efe967760888826e5f4a144902c6133207380920",
+          "url": "https://github.com/henry40408/lur/commit/ca285000637b380a1039b8265d64c06e3b14a7d7"
+        },
+        "date": 1796143023484,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 275605,
+            "range": "± 2492",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4130,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 146897,
+            "range": "± 1291",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15128509,
+            "range": "± 50492",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2584969,
+            "range": "± 14868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1410154,
+            "range": "± 18129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1553575,
+            "range": "± 9853",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2165764,
+            "range": "± 42132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1096252,
+            "range": "± 125021",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1240844,
+            "range": "± 12190",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8881,
+            "range": "± 464",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9258,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12563,
+            "range": "± 237",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 242496,
+            "range": "± 2006",
             "unit": "ns/iter"
           }
         ]
