@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796143024268,
+  "lastUpdate": 1796145036819,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11777,6 +11777,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 242496,
             "range": "± 2006",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "951d44755f43db46fe95b0bea92f61b135c17770",
+          "message": "fix(config)!: refuse config values that would be dropped or depend on cwd (#276)\n\nA wrong type under [allow] was dropped without a word, a relative fs path\ngranted a different place in each working directory, and an env name\ncontaining `=` granted nothing. All three now stop startup.\n\n- fs_read and fs_write in the config take absolute paths, `~` or `~/...`.\n  Flag paths still resolve against the working directory.\n- A relative path or wrong type is refused under any profile; an env name\n  containing `=` is refused when the allowlists are used.\n- Document that lur.fs does not detect hard links.\n\nBREAKING CHANGE: a config with a relative fs path or a wrong value type,\nand an env allowlist name containing `=`, no longer start.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T01:05:59+08:00",
+          "tree_id": "e83e1ce70229de5e2e23bf596f255173feac65d5",
+          "url": "https://github.com/henry40408/lur/commit/951d44755f43db46fe95b0bea92f61b135c17770"
+        },
+        "date": 1796145034012,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 241257,
+            "range": "± 5305",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3528,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 320185,
+            "range": "± 1779",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16447515,
+            "range": "± 67282",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2471333,
+            "range": "± 6088",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1459002,
+            "range": "± 8137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1504371,
+            "range": "± 7144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2173295,
+            "range": "± 36801",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1290942,
+            "range": "± 7893",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1626631,
+            "range": "± 9675",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8728,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9198,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 13408,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 388979,
+            "range": "± 1945",
             "unit": "ns/iter"
           }
         ]
