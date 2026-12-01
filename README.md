@@ -565,6 +565,8 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
 - Paths are canonicalized before the allowlist check, defeating `..` and symlink escapes.
 - Files are opened confined to the granted root, so a symlink swapped in mid-call cannot
   escape either.
+- A symlink put in place of a file granted by name, after startup, is not followed to a file
+  the policy does not grant.
 
 #### `lur.http`
 

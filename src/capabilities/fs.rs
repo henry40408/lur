@@ -9,9 +9,13 @@
 //!   the check). Canonicalizing still picks the granting root, but the OS confines the open to
 //!   that root, so losing the race can only reach files inside it. Cost: +17 KB binary.
 //! - Rejected: hand-rolled `openat2` (`unsafe`, no macOS equivalent).
-//! - Consequences: a file root is a handle on its parent plus the one allowed name; `--loose`
-//!   is a handle on `/` (one code path); a dangling symlink pointing inside the root can be
-//!   written through, one pointing out is refused at open time.
+//! - A file root is a handle on its parent plus the one allowed name. The parent also holds
+//!   files outside the grant, so that open follows no symlink. The option comes from
+//!   `cap-fs-ext`; `O_NOFOLLOW` as a custom flag is not enough, because `cap-std` follows
+//!   links itself where it cannot use `openat2` (macOS, and Linux without that call).
+//! - Consequences: `--loose` is a handle on `/` (one code path); under a directory root, a
+//!   dangling symlink pointing inside the root can be written through, one pointing out is
+//!   refused at open time.
 
 use std::path::PathBuf;
 use std::sync::Arc;
