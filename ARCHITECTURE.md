@@ -180,6 +180,11 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are ignored on purpose: through a
   proxy the name is resolved remotely and bypasses the resolver.
 - **`lur.env`** returns `nil` for both denied and unset, so it isn't an existence oracle.
+  `Policy::allows_env` refuses any name containing `=`, even under allow-all: macOS
+  `getenv` stops there and would read a variable other than the one granted.
+- **Net rules** are validated when the policy is built, not when a request is made. A rule
+  that cannot be read, or whose host `url::Host::parse` would spell differently, letter case
+  aside (so no request could match it), fails startup instead of widening or doing nothing.
 
 ## One-shot mode
 
@@ -841,6 +846,11 @@ still starve.
 `~/.config/lur/config`; skipped with `--no-config`). `build_policy` picks the profile by
 precedence `-A`/`--loose` > `--strict` > config `default_profile` > strict; under strict,
 allowlists are the union of config and flag grants.
+
+`HOME` and `XDG_CONFIG_HOME` are used only when absolute (`base_dir`), both for finding the
+config and for expanding `~` in it: a relative base would let whoever can write the working
+directory choose the policy. A `~` with no usable `HOME` is a startup error rather than a
+literal path.
 
 ## Tests & CI
 

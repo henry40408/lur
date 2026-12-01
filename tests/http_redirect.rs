@@ -46,6 +46,7 @@ fn url(srv: &Server, path: &str) -> String {
 fn run(script: &str) -> Result<(), String> {
     let policy = Policy::strict()
         .with_net(vec!["127.0.0.1".to_string()])
+        .unwrap()
         .allow_private();
     Runtime::with_config(RuntimeConfig {
         policy: Arc::new(policy),

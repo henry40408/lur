@@ -129,7 +129,7 @@ Scripts are Luau source text; precompiled bytecode is refused.
 | `--allow-fs-write` | PATH | | Add a writable root (repeatable). |
 | `--allow-fs` | PATH | | Add a read + write root (repeatable). |
 | `--allow-env` | NAME | | Allow reading an environment variable (repeatable). |
-| `--allow-net` | HOST | | Allow a host or `host:port`; IPv6 as `::1`, `[::1]`, or `[::1]:port` (repeatable). |
+| `--allow-net` | HOST | | Allow a host or `host:port` (repeatable); see [Network rules](#network-rules). |
 | `--allow-private` | — | off | Permit loopback/private/link-local/CGNAT/multicast and cloud-metadata addresses, incl. IPv6 forms embedding them (SSRF guard off). |
 | `--memory` | SIZE | `256m` | Per-VM memory cap; `0` = unlimited. |
 | `--max-http-body` | SIZE | `16m` | Cap on a buffered `lur.http` response body. |
@@ -179,8 +179,24 @@ fs_write = ["./out"]
 env      = ["API_KEY", "DEBUG"]
 ```
 
+`XDG_CONFIG_HOME` and `HOME` count only when they hold an absolute path; an empty or
+relative value is ignored, so `lur` never picks up a config from the working directory
+through them.
+
 The profile is last-wins (`--strict`/`--loose`/`-A` override `default_profile`);
-allowlists are additive (config ∪ flags). `~` in config paths expands to `$HOME`.
+allowlists are additive (config ∪ flags). A leading `~` in config paths expands to `$HOME`;
+when those paths are used (not under `loose`), startup fails if `HOME` holds no absolute
+path.
+
+### Network rules
+
+A rule is `host`, `host:port`, an IPv6 address (`::1`, `[::1]`, `[::1]:port`), or `*` /
+`*:port` for any host. A bare IPv6 address is read whole (`::1:8080` is an address), so put
+brackets around it to add a port. Startup fails (exit `2`) on a rule that could never mean
+what it says: a port outside 0–65535, a URL or path, a partial wildcard such as
+`*.example.com`, or a host spelled differently from how a request URL reports it, letter
+case aside (write `127.0.0.1`, not `127.1`, and punycode, not non-ASCII). Under the `loose`
+profile every host is allowed and rules are not read.
 
 ## Lua API
 
@@ -602,7 +618,7 @@ Guards:
 #### `lur.env`
 
 `lur.env(name) → string | nil` (`lur.env` is itself the function). `nil` for both denied
-and unset, so it is not an oracle.
+and unset, so it is not an oracle. A name containing `=` always reads as `nil`.
 
 ### Storage (requires `--db`)
 

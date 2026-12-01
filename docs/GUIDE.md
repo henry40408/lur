@@ -574,16 +574,19 @@ assert(lur.fs.read("./note.txt") == "hello")
 
 `lur.env(name) → string | nil` (`lur.env` is itself the function). Grant with
 `--allow-env` (or `-A`). It returns `nil` for **both** denied and unset, so it is not an
-oracle.
+oracle. A name containing `=` always reads as `nil`.
 
 ```lua
 assert(lur.env("LUR_GUIDE_DEFINITELY_UNSET") == nil)
+assert(lur.env("PATH=") == nil)
 ```
 
 ### lur.http
 
 `request(method, url, opts?)` plus `get`/`post`/`put`/`patch`/`delete`/`head(url, opts?)`.
-Grant hosts with `--allow-net`.
+Grant hosts with `--allow-net` (`host`, `host:port`, `[::1]:port`, or `*`). A rule that
+could never mean what it says, such as `http://example.com` or `*.example.com`, stops
+`lur` at startup.
 
 | `opts` | Type | Meaning |
 | --- | --- | --- |
