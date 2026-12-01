@@ -7,14 +7,18 @@
 //! Each root is held as an open directory handle (`cap-std`). `lur.fs` opens
 //! files through [`Beneath`], so a symlink swapped in after the check cannot lead
 //! out of the root: the check only picks which root, the OS enforces confinement.
+//! A file root's handle is on the parent directory, which also holds files
+//! outside the grant, so opening a file root follows no symlink.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, File, OpenOptions};
 use thiserror::Error;
 
 /// `host` (any port) or `host:port`; `*` matches any host (still subject to
@@ -133,6 +137,10 @@ impl FsRoot {
         Beneath {
             dir: Arc::clone(&self.dir),
             rel: self.relative(resolved),
+            follow: match self.file {
+                Some(_) => FollowSymlinks::No,
+                None => FollowSymlinks::Yes,
+            },
         }
     }
 
@@ -156,15 +164,27 @@ impl FsRoot {
 pub struct Beneath {
     dir: Arc<Dir>,
     rel: PathBuf,
+    /// `No` for a file root: `dir` also holds siblings the grant does not cover.
+    follow: FollowSymlinks,
 }
 
 impl Beneath {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        self.dir.read(&self.rel)
+        let mut data = Vec::new();
+        // The `std` file sizes the buffer from its metadata before reading.
+        self.open(OpenOptions::new().read(true))?
+            .into_std()
+            .read_to_end(&mut data)?;
+        Ok(data)
     }
 
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        self.dir.write(&self.rel, data)
+        self.open(OpenOptions::new().write(true).create(true).truncate(true))?
+            .write_all(data)
+    }
+
+    fn open(&self, options: &mut OpenOptions) -> std::io::Result<File> {
+        self.dir.open_with(&self.rel, options.follow(self.follow))
     }
 }
 
@@ -480,6 +500,106 @@ mod tests {
         let p = Policy::from_roots(std::slice::from_ref(&a), &[]).unwrap();
         assert_eq!(p.open_read(&a).unwrap().read().unwrap(), b"a");
         assert!(matches!(p.open_read(&b), Err(PolicyError::Denied { .. })));
+    }
+
+    /// A directory holding a granted file and a sibling the grant does not cover.
+    #[cfg(unix)]
+    fn file_beside_sibling() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let granted = dir.path().join("granted");
+        let sibling = dir.path().join("sibling");
+        std::fs::write(&granted, b"granted").unwrap();
+        std::fs::write(&sibling, b"sibling").unwrap();
+        (dir, granted, sibling)
+    }
+
+    #[cfg(unix)]
+    fn replace_with_symlink(path: &Path, target: &str) {
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_root_does_not_read_a_sibling_through_a_swapped_in_symlink() {
+        let (_dir, granted, _sibling) = file_beside_sibling();
+        let p = Policy::from_roots(std::slice::from_ref(&granted), &[]).unwrap();
+        let file = p.open_read(&granted).unwrap(); // check passes here
+        replace_with_symlink(&granted, "sibling");
+
+        assert!(file.read().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_root_does_not_overwrite_a_sibling_through_a_swapped_in_symlink() {
+        let (_dir, granted, sibling) = file_beside_sibling();
+        let p = Policy::from_roots(&[], std::slice::from_ref(&granted)).unwrap();
+        let file = p.open_write(&granted).unwrap(); // check passes here
+        replace_with_symlink(&granted, "sibling");
+
+        assert!(file.write(b"x").is_err());
+        assert_eq!(std::fs::read(sibling).unwrap(), b"sibling");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_root_does_not_create_a_sibling_through_a_dangling_symlink() {
+        let (dir, granted, _sibling) = file_beside_sibling();
+        let p = Policy::from_roots(&[], std::slice::from_ref(&granted)).unwrap();
+        replace_with_symlink(&granted, "made");
+
+        assert!(p.open_write(&granted).unwrap().write(b"x").is_err());
+        assert!(!dir.path().join("made").exists());
+    }
+
+    /// The grant is on the name: a new version may be renamed onto it, and it
+    /// may be removed and written again.
+    #[cfg(unix)]
+    #[test]
+    fn file_root_follows_its_name_across_replacement_and_removal() {
+        let (dir, granted, _sibling) = file_beside_sibling();
+        let roots = std::slice::from_ref(&granted);
+        let p = Policy::from_roots(roots, roots).unwrap();
+
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(replacement, &granted).unwrap();
+        assert_eq!(
+            p.open_read(&granted).unwrap().read().unwrap(),
+            b"replacement"
+        );
+
+        std::fs::remove_file(&granted).unwrap();
+        p.open_write(&granted).unwrap().write(b"again").unwrap();
+        assert_eq!(p.open_read(&granted).unwrap().read().unwrap(), b"again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_root_granted_through_a_symlink_covers_its_target() {
+        let (dir, granted, _sibling) = file_beside_sibling();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("granted", &link).unwrap();
+        let roots = std::slice::from_ref(&link);
+        let p = Policy::from_roots(roots, roots).unwrap();
+
+        assert_eq!(p.open_read(&link).unwrap().read().unwrap(), b"granted");
+        p.open_write(&link).unwrap().write(b"x").unwrap();
+        assert_eq!(std::fs::read(granted).unwrap(), b"x");
+    }
+
+    /// A write replaces the whole file, as `std::fs::write` does.
+    #[test]
+    fn write_truncates_what_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"longer than the new content").unwrap();
+        let roots = std::slice::from_ref(&file);
+        let p = Policy::from_roots(&[], roots).unwrap();
+
+        p.open_write(&file).unwrap().write(b"short").unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"short");
     }
 
     #[test]

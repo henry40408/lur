@@ -168,7 +168,9 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
 
 - **`lur.fs`** canonicalizes to pick the granting root (defeating `..` and symlink escapes),
   then opens the file beneath that root's `cap-std` directory handle, so a symlink swapped in
-  after the check cannot lead out of the root.
+  after the check cannot lead out of the root. A file root's handle is on the parent
+  directory, which also holds files outside the grant, so opening a file root follows no
+  symlink.
 - **`lur.http`** checks every request and redirect hop against the net allowlist, uses a DNS
   resolver rejecting loopback/private/link-local IPs unless `--allow-private` (SSRF guard),
   caps a call at 10 requests (redirects included) and the buffered body (`--max-http-body`),
