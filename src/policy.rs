@@ -30,53 +30,35 @@ struct HostRule {
 }
 
 impl HostRule {
-    fn parse(s: &str) -> Self {
-        let mut rule = Self::parse_parts(s);
-        rule.ip = rule.host.parse().ok();
-        rule
-    }
-
-    fn parse_parts(s: &str) -> Self {
-        // Bracketed IPv6, optionally with a port: [::1] or [::1]:6379.
-        if let Some(rest) = s.strip_prefix('[') {
-            if let Some((h, p)) = rest.split_once("]:") {
-                return Self {
-                    host: h.to_lowercase(),
-                    ip: None,
-                    port: p.parse().ok(),
-                };
-            }
-            if let Some(h) = rest.strip_suffix(']') {
-                return Self {
-                    host: h.to_lowercase(),
-                    ip: None,
-                    port: None,
-                };
-            }
-        }
-        // A bare IPv6 literal contains colons but no port.
-        if s.parse::<Ipv6Addr>().is_ok() {
-            return Self {
-                host: s.to_lowercase(),
-                ip: None,
-                port: None,
-            };
-        }
-        // host:port (single colon) or a bare host.
-        if let Some((h, p)) = s.rsplit_once(':')
-            && let Ok(port) = p.parse::<u16>()
-        {
-            return Self {
-                host: h.to_lowercase(),
-                ip: None,
-                port: Some(port),
-            };
-        }
+    fn any() -> Self {
         Self {
-            host: s.to_lowercase(),
+            host: "*".to_string(),
             ip: None,
             port: None,
         }
+    }
+
+    /// Refuses a rule that could not mean what it says, rather than reading it
+    /// as a wider rule or as one that matches nothing.
+    fn parse(rule: &str) -> Result<Self, NetRuleError> {
+        Self::parse_parts(rule).map_err(|reason| NetRuleError {
+            rule: rule.to_string(),
+            reason,
+        })
+    }
+
+    fn parse_parts(rule: &str) -> Result<Self, String> {
+        let (host, port) = match rule.strip_prefix('[') {
+            Some(rest) => split_bracketed(rest)?,
+            None => split_unbracketed(rule)?,
+        };
+        check_host(host)?;
+        let host = host.to_lowercase();
+        Ok(Self {
+            ip: host.parse().ok(),
+            port: port.map(parse_port).transpose()?,
+            host,
+        })
     }
 
     /// `host` is lowercased with any IPv6 brackets stripped; `ip` is its parse.
@@ -88,6 +70,59 @@ impl HostRule {
             };
         host_ok && self.port.is_none_or(|p| p == port)
     }
+}
+
+/// Splits what follows the `[` of `[host]` or `[host]:port`.
+fn split_bracketed(rest: &str) -> Result<(&str, Option<&str>), String> {
+    let (host, tail) = rest.split_once(']').ok_or("missing `]`")?;
+    if tail.is_empty() {
+        return Ok((host, None));
+    }
+    let port = tail
+        .strip_prefix(':')
+        .ok_or("only `:port` may follow `]`")?;
+    Ok((host, Some(port)))
+}
+
+/// Splits `host`, `host:port`, or a bare IPv6 address.
+fn split_unbracketed(rule: &str) -> Result<(&str, Option<&str>), String> {
+    // An address is read whole, even where its last group looks like a port.
+    if rule.parse::<Ipv6Addr>().is_ok() {
+        return Ok((rule, None));
+    }
+    if rule.contains('/') {
+        return Err("expected `host` or `host:port`, not a URL or a path".to_string());
+    }
+    Ok(match rule.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rule, None),
+    })
+}
+
+/// A host must be `*`, an IPv6 address, or spelled the way a request URL
+/// reports it (letter case aside); no request would match anything else.
+fn check_host(host: &str) -> Result<(), String> {
+    if host == "*" || host.parse::<Ipv6Addr>().is_ok() {
+        return Ok(());
+    }
+    if host.contains(':') {
+        return Err("not an IPv6 address; to add a port, write `[address]:port`".to_string());
+    }
+    if host.contains('*') {
+        return Err("`*` works only on its own, not as part of a name".to_string());
+    }
+    let reported = url::Host::parse(host)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    if reported != host.to_lowercase() {
+        return Err(format!("write the host as `{reported}`"));
+    }
+    Ok(())
+}
+
+fn parse_port(port: &str) -> Result<u16, String> {
+    port.parse()
+        .map_err(|e| format!("the port must be a number from 0 to 65535 ({e})"))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,6 +204,13 @@ impl Beneath {
 }
 
 #[derive(Debug, Error)]
+#[error("invalid net allowlist rule `{rule}`: {reason}")]
+pub struct NetRuleError {
+    rule: String,
+    reason: String,
+}
+
+#[derive(Debug, Error)]
 pub enum PolicyError {
     /// Resolved, but outside every granted root.
     #[error("{op} access to {} is not allowed by the policy", path.display())]
@@ -194,7 +236,7 @@ impl Policy {
         let root = vec![PathBuf::from("/")];
         Ok(Self::from_roots(&root, &root)?
             .allow_all_env()
-            .with_net(vec!["*".to_string()])
+            .allow_any_host()
             .allow_private())
     }
 
@@ -218,13 +260,23 @@ impl Policy {
         self
     }
 
+    /// A name containing `=` is refused even under allow-all: macOS `getenv`
+    /// stops at the `=` and would read a variable that was not granted.
     pub fn allows_env(&self, name: &str) -> bool {
-        self.env_allow_all || self.env_allow.iter().any(|n| n == name)
+        !name.contains('=') && (self.env_allow_all || self.env_allow.iter().any(|n| n == name))
     }
 
     /// Replaces the network allowlist (`host`, `host:port`, or `*`).
-    pub fn with_net(mut self, hosts: Vec<String>) -> Self {
-        self.net_allow = hosts.iter().map(|h| HostRule::parse(h)).collect();
+    pub fn with_net(mut self, rules: Vec<String>) -> Result<Self, NetRuleError> {
+        self.net_allow = rules
+            .iter()
+            .map(|rule| HostRule::parse(rule))
+            .collect::<Result<_, _>>()?;
+        Ok(self)
+    }
+
+    fn allow_any_host(mut self) -> Self {
+        self.net_allow = vec![HostRule::any()];
         self
     }
 
@@ -480,6 +532,87 @@ mod tests {
         let p = Policy::from_roots(std::slice::from_ref(&a), &[]).unwrap();
         assert_eq!(p.open_read(&a).unwrap().read().unwrap(), b"a");
         assert!(matches!(p.open_read(&b), Err(PolicyError::Denied { .. })));
+    }
+
+    #[test]
+    fn net_rules_that_cannot_mean_what_they_say_are_refused() {
+        for rule in [
+            "[::1]:99999",
+            "[::1]:",
+            "[::1]:80 ",
+            "[::1]:abc",
+            "[::1]x",
+            "[::1",
+            "[]",
+            "[::1:99999]",
+            "::1:99999",
+            "a:b:80",
+            "example.com:",
+            "example.com:99999",
+            "*:99999",
+            ":8080",
+            "",
+            " example.com",
+            "http://example.com",
+            "example.com/path",
+            "*.example.com",
+            "user@example.com",
+            "127.1",
+            "bücher.example",
+        ] {
+            let result = Policy::strict().with_net(vec![rule.to_string()]);
+            assert!(result.is_err(), "{rule:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn net_rules_in_every_documented_form_are_accepted() {
+        for rule in [
+            "*",
+            "*:443",
+            "localhost",
+            "Example.COM",
+            "example.com:0",
+            "example.com:65535",
+            "example.com.",
+            "my_service:5000",
+            "xn--bcher-kva.example",
+            "10.0.0.5",
+            "10.0.0.5:6379",
+            "::1",
+            "[::1]",
+            "[FD00::5]:6379",
+            "0:0:0:0:0:0:0:1",
+            "::ffff:127.0.0.1",
+        ] {
+            let result = Policy::strict().with_net(vec![rule.to_string()]);
+            assert!(result.is_ok(), "{rule:?} should be accepted: {result:?}");
+        }
+    }
+
+    #[test]
+    fn undocumented_net_rule_forms_keep_their_meaning() {
+        for (rule, host, port) in [
+            ("[127.0.0.1]:8080", "127.0.0.1", 8080),
+            ("[example.com]", "example.com", 80),
+            ("[*]", "example.com", 80),
+            ("::1:65535", "::1", 65535),
+            ("::ffff:127.0.0.1:80", "::ffff:127.0.0.1", 80),
+            // A whole address wins over reading its last group as a port.
+            ("::1:8080", "::1:8080", 1),
+        ] {
+            let policy = Policy::strict()
+                .with_net(vec![rule.to_string()])
+                .expect(rule);
+            assert!(policy.allows_net(host, port), "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn env_names_containing_equals_are_never_allowed() {
+        let listed = Policy::strict().with_env(vec!["NAME=x".to_string()]);
+        assert!(!listed.allows_env("NAME=x"));
+        assert!(!Policy::strict().allow_all_env().allows_env("NAME="));
     }
 
     #[test]

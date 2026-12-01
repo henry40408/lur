@@ -245,12 +245,19 @@ fn load_config(flags: &CommonFlags) -> Result<Config, String> {
     }
 }
 
+/// The directory an environment variable names. An empty or relative value
+/// would resolve against the working directory, so it counts as unset.
+fn base_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
 /// `$XDG_CONFIG_HOME/lur/config`, else `~/.config/lur/config`.
 fn default_config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
-        return Some(PathBuf::from(xdg).join("lur").join("config"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("lur").join("config"))
+    let base = base_dir("XDG_CONFIG_HOME")
+        .or_else(|| base_dir("HOME").map(|home| home.join(".config")))?;
+    Some(base.join("lur").join("config"))
 }
 
 /// Flags override the config's profile; allowlists are the union of config
@@ -260,11 +267,12 @@ fn build_policy(flags: &CommonFlags, config: &Config) -> Result<Policy, String> 
         return Policy::loose().map_err(|e| e.to_string());
     }
 
-    let allow = collect_allowlists(flags, config);
+    let allow = collect_allowlists(flags, config)?;
     let mut policy = Policy::from_roots(&allow.read, &allow.write)
         .map_err(|e| format!("invalid fs allowlist path: {e}"))?
         .with_env(allow.env)
-        .with_net(allow.net);
+        .with_net(allow.net)
+        .map_err(|e| e.to_string())?;
     if flags.allow_private {
         policy = policy.allow_private();
     }
@@ -289,21 +297,19 @@ struct Allowlists {
     net: Vec<String>,
 }
 
-fn collect_allowlists(flags: &CommonFlags, config: &Config) -> Allowlists {
-    // Config fs paths may use `~`.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let home = home.as_deref();
-    let mut read: Vec<PathBuf> = config
-        .fs_read
+/// Config fs paths may use `~`.
+fn expand_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let home = base_dir("HOME");
+    roots
         .iter()
-        .map(|p| expand_tilde(p, home))
-        .collect();
+        .map(|root| expand_tilde(root, home.as_deref()).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn collect_allowlists(flags: &CommonFlags, config: &Config) -> Result<Allowlists, String> {
+    let mut read = expand_roots(&config.fs_read)?;
     read.extend(flags.allow_fs_read.iter().cloned());
-    let mut write: Vec<PathBuf> = config
-        .fs_write
-        .iter()
-        .map(|p| expand_tilde(p, home))
-        .collect();
+    let mut write = expand_roots(&config.fs_write)?;
     write.extend(flags.allow_fs_write.iter().cloned());
     for p in &flags.allow_fs {
         read.push(p.clone());
@@ -315,12 +321,12 @@ fn collect_allowlists(flags: &CommonFlags, config: &Config) -> Allowlists {
     let mut net = config.net.clone();
     net.extend(flags.allow_net.iter().cloned());
 
-    Allowlists {
+    Ok(Allowlists {
         read,
         write,
         env,
         net,
-    }
+    })
 }
 
 fn build_config(flags: &CommonFlags, args: Vec<String>) -> Result<RuntimeConfig, String> {
