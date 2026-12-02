@@ -857,7 +857,9 @@ literal path.
 
 `Config::parse` refuses a known `[allow]` key of the wrong type, because dropping it would
 hide the mistake, and a relative fs path, which would grant a different place in each
-working directory. Flag paths are relative to the working directory, as the user typing
+working directory. It also refuses an unknown key (top level or `[allow]`): a typo would
+drop its grant, and the config is a policy file, so a restriction added by a newer `lur`
+must not be silently ignored by an older one. The error names the keys, never the values. Flag paths are relative to the working directory, as the user typing
 them expects.
 
 ## Tests & CI

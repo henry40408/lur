@@ -182,7 +182,8 @@ env      = ["API_KEY", "DEBUG"]
 Each `[allow]` value is an array of strings, and each `fs_read` or `fs_write` entry is an
 absolute path, `~`, or a path starting with `~/`. A value of the wrong type or a relative
 path is a startup error under any profile; a relative path given as a flag still resolves
-against the working directory. Unknown keys are ignored.
+against the working directory. An unknown key, at the top level or in `[allow]`, is a startup
+error too, so a misspelled grant (`fs_raed`) fails loudly instead of granting nothing.
 
 `XDG_CONFIG_HOME` and `HOME` count only when they hold an absolute path; an empty or
 relative value is ignored, so `lur` never picks up a config from the working directory
