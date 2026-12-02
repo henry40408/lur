@@ -120,14 +120,16 @@ pub(crate) type Deadline = Arc<Mutex<Option<Instant>>>;
 /// The VM's [`Deadline`], kept in `lua` app data.
 pub(crate) struct VmDeadline(Deadline);
 
+/// When `lua`'s current run must end, if it has a time limit.
+pub(crate) fn current_deadline(lua: &Lua) -> Option<Instant> {
+    lua.app_data_ref::<VmDeadline>()
+        .and_then(|d| *d.0.lock().expect("deadline mutex poisoned"))
+}
+
 /// Whether `lua`'s current run is past its deadline (the interrupt layer has
 /// fired or is about to). `false` with no deadline set.
 pub(crate) fn deadline_passed(lua: &Lua) -> bool {
-    lua.app_data_ref::<VmDeadline>().is_some_and(|d| {
-        d.0.lock()
-            .expect("deadline mutex poisoned")
-            .is_some_and(|at| Instant::now() >= at)
-    })
+    current_deadline(lua).is_some_and(|at| Instant::now() >= at)
 }
 
 /// Chunk name of the Lua loop through which mlua drives every async host call
@@ -240,6 +242,14 @@ impl Runtime {
             rt,
             chunk_name,
         })
+    }
+
+    /// Ends the VM without waiting for work left on Tokio's blocking pool, as dropping it
+    /// would: a name lookup there can outlast the run, and its time limit, by seconds.
+    pub fn shutdown(self) {
+        let Self { lua, rt, .. } = self;
+        drop(lua);
+        rt.shutdown_background();
     }
 
     pub fn run(&self, source: &str) -> Result<(), RunError> {
@@ -391,6 +401,22 @@ fn exit_code_of(values: MultiValue) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_does_not_wait_for_blocking_work() {
+        let runtime = Runtime::new().unwrap();
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.rt.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        running.recv().unwrap();
+        let asked = Instant::now();
+        runtime.shutdown();
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        drop(release);
+    }
 
     /// The interrupt spares mlua's poll loop by its chunk name; an mlua bump
     /// that renames it must fail here, not silently strand drop guards.

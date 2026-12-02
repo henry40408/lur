@@ -153,6 +153,10 @@ Exit status: the script's top-level `return` sets it (a number as-is, `nil`/`fal
 `1`, otherwise or no return → `0`); an uncaught error → `1`; timeout → `124`; exceeding
 `--memory` → `137`; unreadable script or bad flags/config → `2`.
 
+If the process is still running one second after `--timeout`, for example blocked writing
+output that nothing reads, it is ended with `124` within about another second. Output not
+yet written by then may be lost.
+
 ### Server only
 
 | Flag | Value | Default | Description |
@@ -469,7 +473,8 @@ print(lur.feed.rss(
 #### `lur.stdin`
 
 `read()` drains all bytes, `read(n)` reads up to `n` (`nil` at EOF), `lines()` iterates
-newline-stripped lines.
+newline-stripped lines. Under a time limit, a read still waiting for input when the limit
+passes raises.
 
 #### `lur.stdout`
 

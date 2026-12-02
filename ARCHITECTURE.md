@@ -38,6 +38,8 @@ One binary, two modes, one shared core:
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. |
+| `src/watchdog.rs` | Ends a script run that is still there after `--timeout` ([below](#blocking-calls-on-the-standard-streams)). Not in the library; uses `unsafe`. |
+| `src/stdin.rs` | Standard input behind one buffer, with a deadline for each read. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
 | `src/color.rs` | `NO_COLOR`/TTY gate (`color_from_env`, `stderr_color`, `stdout_color`). |
@@ -54,7 +56,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
-| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. These two modules hold all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `watchdog.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
 
 ## Shared core: `build_lua`
 
@@ -143,6 +145,26 @@ happening:
   that point, which cannot be forced. They cost nothing on a normal run.
 - **Rejected:** a GC after every run (hot-path cost); a GC loop alone (one collection only
   frees one level of nested `lur.async` tasks).
+
+#### Blocking calls on the standard streams
+
+A read or write that waits for the other end is a syscall neither layer can interrupt.
+
+- **Reads of stdin** (`stdin.rs`) wait in `poll` until the run's deadline. All of them go
+  through one buffer of our own, because `poll` cannot see what `std::io::stdin` has
+  buffered.
+- **Everything else**, writes and the flush on the way out included, is left to a thread that
+  watches a script run from outside (`watchdog.rs`). One second past `--timeout` it tries
+  to write out what is buffered and to say why, waiting at most another second, then ends
+  the process with `_exit`, since `exit` would flush the very stream that may be stuck.
+  A run that ends by itself closes its VM with `Runtime::shutdown`, which leaves Tokio's
+  blocking pool behind: a name lookup still running there would otherwise hold the process,
+  and could turn a finished run into a `124`.
+- **Rejected: `poll` before each write too.** It needs a replacement for Luau's `print`
+  (C stdio cannot be waited on) and writes of at most `PIPE_BUF`; measured on a pipe,
+  printing many lines and writing large strings became about seven times slower.
+- **Rejected: `O_NONBLOCK`.** It is a property of the open file, shared with the parent
+  process, and large writes to a terminal then fail part way.
 
 ## Capability layer
 

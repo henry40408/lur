@@ -57,7 +57,8 @@ unicode-width = "0.2.2"
 url = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["termios"] }
+libc = "0.2.186"
+rustix = { version = "1.1.4", features = ["event", "termios"] }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

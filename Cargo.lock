@@ -1549,6 +1549,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "libc",
  "libsqlite3-sys",
  "md-5",
  "mlua",

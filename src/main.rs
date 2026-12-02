@@ -1,3 +1,5 @@
+mod watchdog;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -447,8 +449,13 @@ fn run_one_shot(cli: Cli) -> ExitCode {
         }
     };
 
+    if let Some(limit) = cli.timeout {
+        watchdog::start(limit);
+    }
     let outcome = rt.run_to_exit_code(&source, cli.timeout);
-    one_shot_exit_code(outcome, &source, &cli.script.display().to_string())
+    let code = one_shot_exit_code(outcome, &source, &cli.script.display().to_string());
+    rt.shutdown();
+    code
 }
 
 fn one_shot_exit_code(outcome: Result<i32, RunError>, source: &str, chunk: &str) -> ExitCode {
