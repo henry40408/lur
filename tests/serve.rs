@@ -337,6 +337,19 @@ fn req_read_chunked_advances_and_eofs_to_nil() {
 }
 
 #[test]
+fn req_read_with_a_huge_count_after_a_partial_read_returns_the_rest() {
+    let s = serve(
+        "lur.serve.http('POST', '/r', function(req)\n\
+         \treq.read(3000)\n\
+         \treturn { body = #req.read(2^64 - 2048) }\n\
+         end)",
+    );
+    let mut req = request("POST", "/r", "");
+    req.body = vec![b'x'; 4096];
+    assert_eq!(s.dispatch_raw(&req).unwrap().body, b"1096");
+}
+
+#[test]
 fn req_body_unavailable_after_chunked_read() {
     let s = serve(
         "lur.serve.http('POST', '/r', function(req)\n\

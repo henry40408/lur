@@ -562,3 +562,61 @@ fn serve_never_loads_the_app_as_bytecode() {
         .code(1)
         .stderr(predicate::str::contains("binary chunk"));
 }
+
+#[test]
+fn max_concurrency_beyond_what_a_semaphore_holds_still_runs() {
+    lur()
+        .arg("--max-concurrency")
+        .arg(u64::MAX.to_string())
+        .arg(fixture("ok.lua"))
+        .assert()
+        .code(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_is_an_error_not_a_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let missing = OsStr::from_bytes(b"\xff.lua");
+    for args in [vec![missing], vec![OsStr::new("serve"), missing]] {
+        lur()
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("cannot read"));
+    }
+}
+
+/// Runs `lur` with the read end of one of its output pipes already closed.
+fn run_with_closed_pipe(args: &[&Path], close_stdout: bool) -> std::process::Output {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("lur"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", empty_xdg())
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lur starts");
+    if close_stdout {
+        drop(child.stdout.take());
+    } else {
+        drop(child.stderr.take());
+    }
+    child.wait_with_output().expect("lur exits")
+}
+
+#[test]
+fn docs_to_a_closed_stdout_exits_one_without_a_panic() {
+    // The guide is larger than a pipe buffer, so the write meets the closed pipe.
+    let out = run_with_closed_pipe(&[Path::new("docs")], true);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[test]
+fn a_failure_report_to_a_closed_stderr_keeps_the_failure_code() {
+    let out = run_with_closed_pipe(&[&fixture("raise.lua")], false);
+    assert_eq!(out.status.code(), Some(1));
+}

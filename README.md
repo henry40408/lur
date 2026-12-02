@@ -584,7 +584,7 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
 
 | `opts` | Type | Meaning |
 | --- | --- | --- |
-| `headers` | table | request headers |
+| `headers` | table | request headers (at most 1000) |
 | `query` | table | query parameters |
 | `body` / `json` / `form` | one of | raw body, JSON-encoded value, or a flat table of string/number/boolean (url-encoded with sorted keys; `Content-Type` set unless `headers` has one) |
 | `timeout` | ms | per-request timeout; no default of its own (the global `--timeout` still applies) |
@@ -646,7 +646,8 @@ native to the backend.
 | `query(sql, ...params)` | rows (tables keyed by column) | |
 | `tx(fn, opts?)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
-- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
+- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding. SQLite also
+  binds `$1, $2, …` by position, but `$0` is an error, and so is a NUL byte in the SQL text.
 - **Postgres parameter types** — each call sends a value as the type it has in Lua: whole
   numbers as `int8`, other numbers as `float8`, booleans as `bool`, strings as `text`
   (`bytea` if not valid UTF-8), and `nil`/`lur.null` as `text`. Postgres converts or

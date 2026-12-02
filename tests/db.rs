@@ -971,3 +971,67 @@ fn a_timed_out_statement_frees_the_write_lock() {
             .expect("the write lock is free");
     }
 }
+
+/// `$0` is a numbered parameter that selects no argument; sqlx-sqlite panics on
+/// it while binding, which kills the connection's worker thread.
+#[test]
+fn db_refuses_the_zero_numbered_parameter() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        "lur.db.exec('CREATE TABLE t (x)')\n\
+         for _, sql in {\n\
+           'SELECT $0', 'SELECT $000', 'SELECT $0abc', 'SELECT 1 /* c */ + $0',\n\
+           -- A TCL-style index runs to `)`, so the quote or comment marker in it opens nothing.\n\
+           \"SELECT $1(--), $0\", \"SELECT $1('), $0 --'\", 'SELECT $1(\"), $0 --\"', 'SELECT $1([), $0 --]',\n\
+           'SELECT $1(/*), $0 --*/',\n\
+           -- A byte order mark where a token starts is white space.\n\
+           'SELECT \\u{FEFF}$0', 'SELECT (\\u{FEFF}\\u{FEFF}$0)',\n\
+         } do\n\
+           for _, call in { lur.db.query, lur.db.exec } do\n\
+             local ok, err = pcall(call, sql, 1)\n\
+             assert(not ok and tostring(err):find('parameter $0', 1, true), sql .. ': ' .. tostring(err))\n\
+           end\n\
+         end\n\
+         local ok, err = pcall(lur.db.tx, function(tx) tx.query('SELECT $0', 1) end)\n\
+         assert(not ok and tostring(err):find('parameter $0', 1, true), tostring(err))\n\
+         -- The connection still works.\n\
+         assert(lur.db.query('SELECT $1 AS v', 7)[1].v == 7)",
+    )
+    .expect("$0 is refused with an error, not a panic");
+}
+
+#[test]
+fn db_zero_parameter_check_ignores_literals_comments_and_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        "local function one(sql) return lur.db.query(sql)[1].v end\n\
+         assert(one(\"SELECT '$0' AS v\") == '$0')\n\
+         assert(one(\"SELECT 'it''s $0' AS v\") == \"it's $0\")\n\
+         assert(one('SELECT 5 AS v, 1 AS \"a$0\"') == 5)\n\
+         assert(one('SELECT 6 AS v -- $0') == 6)\n\
+         assert(one('SELECT 7 AS v /* $0 */') == 7)\n\
+         assert(one('SELECT a$0 AS v FROM (SELECT 8 AS a$0)') == 8)\n\
+         assert(one('SELECT $1 AS v') == lur.null)\n\
+         assert(one('SELECT $1($0) AS v') == lur.null)\n\
+         assert(one('SELECT \\u{FEFF}$1($0) AS v') == lur.null)",
+    )
+    .expect("a $0 that is not a parameter is left alone");
+}
+
+#[test]
+fn db_refuses_a_nul_byte_in_the_sql_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = db_runtime(dir.path().join("test.db"));
+    rt.run(
+        "for _, call in { lur.db.query, lur.db.exec } do\n\
+           local ok, err = pcall(call, 'SELECT 1;\\0')\n\
+           assert(not ok and tostring(err):find('NUL byte', 1, true), tostring(err))\n\
+         end\n\
+         local ok, err = pcall(lur.db.tx, function(tx) tx.query('SELECT 1;\\0') end)\n\
+         assert(not ok and tostring(err):find('NUL byte', 1, true), tostring(err))\n\
+         assert(lur.db.query('SELECT 1 AS v')[1].v == 1)",
+    )
+    .expect("a NUL byte is refused with an error, not a spinning worker");
+}
