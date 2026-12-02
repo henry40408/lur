@@ -564,6 +564,9 @@ assert(not ok2 and err2.issues[1].message == "must be <= 10")
   escape either.
 - A symlink put in place of a file granted by name, after startup, is not followed to a file
   the policy does not grant.
+- `read` takes regular files only, and no more than `--memory` bytes when that limit is set.
+  A FIFO, a device or a directory is an error. `write` also takes character devices such as
+  `/dev/null`, but not a pipe (to write to standard output, use `lur.stdout.write`).
 - Hard links are not detected: whoever can write to a granted directory, or to the directory
   holding a granted file, can make a file outside the grant reachable through one.
 

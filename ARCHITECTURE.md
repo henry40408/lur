@@ -173,6 +173,13 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   symlink. Known limitation: hard links are not detected, so a file linked into a granted
   place is granted. Rejected: refusing files with more than one link, which also refuses
   files that are hard-linked on purpose (package stores, deduplicated trees).
+  The open passes `O_NONBLOCK` and `fstat` then decides: `read` takes only a regular file of
+  at most `memory_limit` bytes (checked on the size and again on the bytes read, since a file
+  can grow); `write` takes a regular file or a character device, and clears the flag before
+  writing, because a terminal honours it and would fail partway. These calls block in a
+  syscall, so neither timeout layer can interrupt them, and a FIFO's open or a device's read
+  would wait for good. Rejected: running the call on a thread so the timeout can abandon it,
+  which leaves the thread and the file open for as long as the wait lasts.
 - **`lur.http`** checks every request and redirect hop against the net allowlist, uses a DNS
   resolver rejecting loopback/private/link-local IPs unless `--allow-private` (SSRF guard),
   caps a call at 10 requests (redirects included) and the buffered body (`--max-http-body`),

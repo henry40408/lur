@@ -5,6 +5,12 @@ max-threads = 1
 filter = "binary_id(lur::pg) or test(pg_dropped_tx_rolls_back)"
 test-group = "pg-serial"
 
+# These cover FIFOs, devices and huge files, where a regression shows up as a test
+# that never returns or that allocates until it is stopped, so it is cut short.
+[[profile.default.overrides]]
+filter = "binary_id(lur::fs)"
+slow-timeout = { period = "10s", terminate-after = 2 }
+
 # The two SQLite concurrent-writer tests assert that the busy layers mask every
 # SQLITE_BUSY under contention, which makes them sensitive to how loaded the
 # runner is. Raising `busy_timeout` back to 5 s widened that budget by roughly

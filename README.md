@@ -572,6 +572,11 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
   escape either.
 - A symlink put in place of a file granted by name, after startup, is not followed to a file
   the policy does not grant.
+- `read` takes regular files only, and no more than `--memory` bytes when that limit is set.
+  A FIFO, a device or a directory is an error, because reading one can wait without end, and
+  `--timeout` cannot interrupt the wait. `write` takes regular files and character devices
+  such as `/dev/null`; a FIFO or any other pipe is an error, including `/dev/stdout` when
+  output is piped (use `lur.stdout.write`).
 - Hard links are not detected. Whoever can write to a granted directory, or to the directory
   holding a granted file, can put a hard link there to another file on the same filesystem,
   and `lur.fs` then treats it as granted. Linux limits who may create such a link when
