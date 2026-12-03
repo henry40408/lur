@@ -96,6 +96,10 @@ pub(crate) fn abort_table(lua: &Lua, ctx: &ServeCtx, abort: Abort<'_>) -> mlua::
     );
     if !data.is_nil() {
         let encoded = json::lua_to_json(lua, &data).map_err(|e| {
+            // Running out of memory says nothing about the data.
+            if crate::runtime::is_memory_error(&e) {
+                return e;
+            }
             mlua::Error::runtime(format!("lur.serve.abort: data is not JSON-encodable: {e}"))
         })?;
         body.insert("data".into(), encoded);

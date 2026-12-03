@@ -14,6 +14,7 @@ use serde_json::Value as Json;
 
 use super::null;
 use crate::capabilities::argcheck;
+use crate::host_memory::{Meter, sum_per_byte};
 use crate::runtime::{DeadlinePoll, RunError};
 
 pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
@@ -126,21 +127,42 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &Json, drop_null: bool) -> mlua::Res
 /// native stack overflows and kills the process, so a cycle simply hits this.
 const MAX_ENCODE_DEPTH: usize = 128;
 
-/// Ends at the deadline: a table referenced from many places is written out at
-/// each of them, so a small value can describe an enormous document.
+/// Ends at the deadline or the VM's host memory budget: a table referenced
+/// from many places is written out at each of them, so a small value can
+/// describe an enormous document.
 pub(crate) fn lua_to_json(lua: &Lua, value: &Value) -> mlua::Result<Json> {
-    encode_value(&mut DeadlinePoll::new(lua), value, 0)
+    let mut walk = Walk {
+        poll: DeadlinePoll::new(lua),
+        meter: Meter::new(lua),
+    };
+    encode_value(&mut walk, value, 0)
 }
 
-fn encode_value(poll: &mut DeadlinePoll<'_>, value: &Value, depth: usize) -> mlua::Result<Json> {
-    poll.step()?;
+/// What copying a value costs, counted as it goes.
+struct Walk<'a> {
+    poll: DeadlinePoll<'a>,
+    meter: Meter<'a>,
+}
+
+/// Estimates of what a copied value takes: any value, with its share of the
+/// output, and an object's first tree node and each entry after.
+const VALUE_BYTES: usize = 40;
+const OBJECT_BYTES: usize = 640;
+const ENTRY_BYTES: usize = 64;
+
+/// Copies of a string alive at once: in the copied value and in the output.
+const TEXT_COPIES: usize = 2;
+
+fn encode_value(walk: &mut Walk<'_>, value: &Value, depth: usize) -> mlua::Result<Json> {
+    walk.poll.step()?;
+    walk.meter.add(VALUE_BYTES)?;
     match value {
         Value::Nil => Ok(Json::Null),
         Value::Boolean(b) => Ok(Json::Bool(*b)),
         Value::Integer(i) => Ok(Json::Number((*i).into())),
         Value::Number(f) => number_to_json(*f),
         Value::String(s) => copy_text(
-            poll,
+            walk,
             s,
             "lur.json.encode: string is not valid UTF-8 (base64-encode binary first)",
         )
@@ -152,7 +174,7 @@ fn encode_value(poll: &mut DeadlinePoll<'_>, value: &Value, depth: usize) -> mlu
                     "lur.json.encode: value is cyclic or nested deeper than {MAX_ENCODE_DEPTH} levels"
                 )));
             }
-            table_to_json(poll, t, depth + 1)
+            table_to_json(walk, t, depth + 1)
         }
         other => Err(Error::runtime(format!(
             "lur.json.encode: cannot encode a {} value",
@@ -161,10 +183,28 @@ fn encode_value(poll: &mut DeadlinePoll<'_>, value: &Value, depth: usize) -> mlu
     }
 }
 
+/// What escaping adds to `text` written as a JSON string.
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "`||` would branch on every byte"
+)]
+pub(crate) fn escaping(text: &[u8]) -> usize {
+    sum_per_byte(text, |byte| {
+        let quoted = (byte == b'"') | (byte == b'\\');
+        let control = byte < b' ';
+        // The controls written as two characters rather than six.
+        let short =
+            (byte == b'\n') | (byte == b'\r') | (byte == b'\t') | (byte == 0x08) | (byte == 0x0c);
+        u8::from(quoted) + 5 * u8::from(control) - 4 * u8::from(short)
+    })
+}
+
 /// `s` as owned text, or the error `invalid` when it is not UTF-8.
-fn copy_text(poll: &DeadlinePoll<'_>, s: &LuaString, invalid: &str) -> mlua::Result<String> {
+fn copy_text(walk: &mut Walk<'_>, s: &LuaString, invalid: &str) -> mlua::Result<String> {
     let bytes = s.as_bytes();
-    poll.check_before_long(bytes.len())?;
+    walk.poll.check_before_long(bytes.len())?;
+    walk.meter
+        .add(TEXT_COPIES * bytes.len() + escaping(&bytes))?;
     match std::str::from_utf8(&bytes) {
         Ok(text) => Ok(text.to_owned()),
         Err(_) => Err(Error::runtime(invalid)),
@@ -187,11 +227,11 @@ fn number_to_json(f: f64) -> mlua::Result<Json> {
 }
 
 /// Array iff the keys are exactly `1..#t`; otherwise (and when empty) an object.
-fn table_to_json(poll: &mut DeadlinePoll<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
+fn table_to_json(walk: &mut Walk<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
     if is_sequence(t)? {
-        return encode_array(poll, t, depth);
+        return encode_array(walk, t, depth);
     }
-    encode_object(poll, t, depth)
+    encode_object(walk, t, depth)
 }
 
 /// True when the table is non-empty and its keys are exactly `1..#t`.
@@ -217,28 +257,33 @@ fn is_sequence(t: &Table) -> mlua::Result<bool> {
     Ok(len > 0 && in_sequence && count == len)
 }
 
-fn encode_array(poll: &mut DeadlinePoll<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
+fn encode_array(walk: &mut Walk<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
     let len = t.raw_len();
     let mut arr = Vec::with_capacity(len);
     for i in 1..=len {
-        arr.push(encode_value(poll, &t.raw_get::<Value>(i as i64)?, depth)?);
+        arr.push(encode_value(walk, &t.raw_get::<Value>(i as i64)?, depth)?);
     }
     Ok(Json::Array(arr))
 }
 
-fn encode_object(poll: &mut DeadlinePoll<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
+fn encode_object(walk: &mut Walk<'_>, t: &Table, depth: usize) -> mlua::Result<Json> {
     let mut map = serde_json::Map::new();
     for pair in t.clone().pairs::<Value, Value>() {
         let (k, v) = pair?;
         let key = match &k {
-            Value::String(s) => copy_text(poll, s, "lur.json.encode: object key is not UTF-8")?,
+            Value::String(s) => copy_text(walk, s, "lur.json.encode: object key is not UTF-8")?,
             _ => {
                 return Err(Error::runtime(
                     "lur.json.encode: object keys must be strings",
                 ));
             }
         };
-        map.insert(key, encode_value(poll, &v, depth)?);
+        walk.meter.add(if map.is_empty() {
+            OBJECT_BYTES
+        } else {
+            ENTRY_BYTES
+        })?;
+        map.insert(key, encode_value(walk, &v, depth)?);
     }
     Ok(Json::Object(map))
 }
@@ -247,6 +292,13 @@ fn encode_object(poll: &mut DeadlinePoll<'_>, t: &Table, depth: usize) -> mlua::
 mod tests {
     use super::*;
     use crate::runtime::lua_past_deadline;
+
+    #[test]
+    fn escaping_is_what_writing_a_string_adds() {
+        let text: String = (0..128u8).map(char::from).cycle().take(1000).collect();
+        let written = serde_json::to_string(&text).unwrap();
+        assert_eq!(escaping(text.as_bytes()), written.len() - 2 - text.len());
+    }
 
     #[test]
     fn encoding_gives_up_past_the_deadline() {

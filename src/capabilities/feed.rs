@@ -25,7 +25,8 @@ use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesText, Event};
 use serde_json::{Map, json};
 
-use crate::capabilities::argcheck;
+use crate::capabilities::{argcheck, json};
+use crate::host_memory::{Meter, sum_per_byte};
 use crate::runtime::RunError;
 
 struct Meta {
@@ -57,23 +58,85 @@ struct Item {
     enclosure: Option<Enclosure>,
 }
 
+/// Estimate of what an item takes beyond its text: the copy read here and the
+/// object built from it.
+const ITEM_BYTES: usize = 1024;
+
+/// Copies of a string alive at once: read here, in the document being built, and
+/// in the output.
+const TEXT_COPIES: usize = 3;
+
+/// What rendering a feed takes, counted as its tables are read.
+struct Cost<'a> {
+    meter: Meter<'a>,
+    /// What writing a string out in the feed's format adds to it.
+    escaping: fn(&[u8]) -> usize,
+}
+
+impl Cost<'_> {
+    /// An owned copy of `text`, counted before it is made along with what it
+    /// takes until the feed is rendered.
+    fn copy(&mut self, text: &str) -> mlua::Result<String> {
+        let escaped = (self.escaping)(text.as_bytes());
+        self.meter.add(TEXT_COPIES * text.len() + escaped)?;
+        Ok(text.to_owned())
+    }
+}
+
+/// What escaping adds to `text` written out in XML.
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "`||` would branch on every byte"
+)]
+fn xml_escaping(text: &[u8]) -> usize {
+    sum_per_byte(text, |byte| {
+        let quote = (byte == b'"') | (byte == b'\'');
+        let angle = (byte == b'<') | (byte == b'>');
+        5 * u8::from(quote) + 4 * u8::from(byte == b'&') + 3 * u8::from(angle)
+    })
+}
+
 pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
     let feed = lua.create_table()?;
-    install_format(lua, &feed, "rss", render_rss)?;
-    install_format(lua, &feed, "atom", render_atom)?;
-    install_format(lua, &feed, "json", render_json)?;
+    let formats = [
+        Format {
+            name: "rss",
+            render: render_rss,
+            escaping: xml_escaping,
+        },
+        Format {
+            name: "atom",
+            render: render_atom,
+            escaping: xml_escaping,
+        },
+        Format {
+            name: "json",
+            render: render_json,
+            escaping: json::escaping,
+        },
+    ];
+    for format in formats {
+        install_format(lua, &feed, format)?;
+    }
     lur.set("feed", feed)?;
     Ok(())
 }
 
-type Render = fn(&Meta, &[Item]) -> mlua::Result<String>;
-
-fn install_format(
-    lua: &Lua,
-    feed: &Table,
+#[derive(Clone, Copy)]
+struct Format {
     name: &'static str,
     render: Render,
-) -> Result<(), RunError> {
+    escaping: fn(&[u8]) -> usize,
+}
+
+type Render = fn(&Meta, &[Item]) -> mlua::Result<String>;
+
+fn install_format(lua: &Lua, feed: &Table, format: Format) -> Result<(), RunError> {
+    let Format {
+        name,
+        render,
+        escaping,
+    } = format;
     let f = lua.create_function(move |lua, (meta, items, opts): (Value, Value, Value)| {
         let fname = format!("lur.feed.{name}");
         let meta: Table = argcheck::arg(
@@ -95,8 +158,13 @@ fn install_format(
             },
         )?;
         let skip_invalid = skip_invalid_opt(lua, opts, &fname)?;
-        let meta = read_meta(&meta, &fname)?;
-        let items = read_items(&items, &fname, skip_invalid)?;
+        // Held until the feed is rendered.
+        let mut cost = Cost {
+            meter: Meter::new(lua),
+            escaping,
+        };
+        let meta = read_meta(&mut cost, &meta, &fname)?;
+        let items = read_items(&mut cost, &items, &fname, skip_invalid)?;
         render(&meta, &items).map_err(|e| Error::runtime(format!("lur.feed.{name}: {e}")))
     })?;
     feed.set(name, f)?;
@@ -105,13 +173,15 @@ fn install_format(
 
 // ---- reading Lua tables ----
 
-fn opt_str(t: &Table, key: &str, ctx: &str) -> mlua::Result<Option<String>> {
+fn opt_str(cost: &mut Cost<'_>, t: &Table, key: &str, ctx: &str) -> mlua::Result<Option<String>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::String(s) => s
-            .to_str()
-            .map(|s| Some(s.to_string()))
-            .map_err(|e| Error::runtime(format!("{ctx}.{key}: {e}"))),
+        Value::String(s) => {
+            let text = s
+                .to_str()
+                .map_err(|e| Error::runtime(format!("{ctx}.{key}: {e}")))?;
+            cost.copy(&text).map(Some)
+        }
         other => Err(Error::runtime(format!(
             "{ctx}.{key} must be string, got {}",
             other.type_name()
@@ -119,8 +189,8 @@ fn opt_str(t: &Table, key: &str, ctx: &str) -> mlua::Result<Option<String>> {
     }
 }
 
-fn req_str(t: &Table, key: &str, ctx: &str) -> mlua::Result<String> {
-    opt_str(t, key, ctx)?.ok_or_else(|| Error::runtime(format!("{ctx}.{key} is required")))
+fn req_str(cost: &mut Cost<'_>, t: &Table, key: &str, ctx: &str) -> mlua::Result<String> {
+    opt_str(cost, t, key, ctx)?.ok_or_else(|| Error::runtime(format!("{ctx}.{key} is required")))
 }
 
 fn opt_ms(t: &Table, key: &str, ctx: &str) -> mlua::Result<Option<i64>> {
@@ -132,15 +202,15 @@ fn opt_ms(t: &Table, key: &str, ctx: &str) -> mlua::Result<Option<i64>> {
     Ok(ms)
 }
 
-fn read_meta(t: &Table, fname: &str) -> mlua::Result<Meta> {
+fn read_meta(cost: &mut Cost<'_>, t: &Table, fname: &str) -> mlua::Result<Meta> {
     let ctx = format!("{fname}: meta");
     Ok(Meta {
-        title: req_str(t, "title", &ctx)?,
-        link: opt_str(t, "link", &ctx)?,
-        feed_url: opt_str(t, "feed_url", &ctx)?,
-        description: opt_str(t, "description", &ctx)?,
-        language: opt_str(t, "language", &ctx)?,
-        id: opt_str(t, "id", &ctx)?,
+        title: req_str(cost, t, "title", &ctx)?,
+        link: opt_str(cost, t, "link", &ctx)?,
+        feed_url: opt_str(cost, t, "feed_url", &ctx)?,
+        description: opt_str(cost, t, "description", &ctx)?,
+        language: opt_str(cost, t, "language", &ctx)?,
+        id: opt_str(cost, t, "id", &ctx)?,
         updated: opt_ms(t, "updated", &ctx)?,
     })
 }
@@ -181,7 +251,12 @@ fn lacks_title(item: &Table) -> mlua::Result<bool> {
     })
 }
 
-fn read_items(t: &Table, fname: &str, skip_invalid: bool) -> mlua::Result<Vec<Item>> {
+fn read_items(
+    cost: &mut Cost<'_>,
+    t: &Table,
+    fname: &str,
+    skip_invalid: bool,
+) -> mlua::Result<Vec<Item>> {
     let mut items = Vec::new();
     for (i, value) in t.sequence_values::<Value>().enumerate() {
         let n = i + 1;
@@ -192,29 +267,30 @@ fn read_items(t: &Table, fname: &str, skip_invalid: bool) -> mlua::Result<Vec<It
         if skip_invalid && lacks_title(&item)? {
             continue;
         }
-        items.push(read_item(&item, &ctx)?);
+        cost.meter.add(ITEM_BYTES)?;
+        items.push(read_item(cost, &item, &ctx)?);
     }
     Ok(items)
 }
 
-fn read_item(t: &Table, ctx: &str) -> mlua::Result<Item> {
-    let categories = read_categories(t, ctx)?;
-    let enclosure = read_enclosure(t, ctx)?;
+fn read_item(cost: &mut Cost<'_>, t: &Table, ctx: &str) -> mlua::Result<Item> {
+    let categories = read_categories(cost, t, ctx)?;
+    let enclosure = read_enclosure(cost, t, ctx)?;
     Ok(Item {
-        title: req_str(t, "title", ctx)?,
-        link: opt_str(t, "link", ctx)?,
-        guid: opt_str(t, "guid", ctx)?,
+        title: req_str(cost, t, "title", ctx)?,
+        link: opt_str(cost, t, "link", ctx)?,
+        guid: opt_str(cost, t, "guid", ctx)?,
         date: opt_ms(t, "date", ctx)?,
         updated: opt_ms(t, "updated", ctx)?,
-        summary: opt_str(t, "summary", ctx)?,
-        content: opt_str(t, "content", ctx)?,
-        author: opt_str(t, "author", ctx)?,
+        summary: opt_str(cost, t, "summary", ctx)?,
+        content: opt_str(cost, t, "content", ctx)?,
+        author: opt_str(cost, t, "author", ctx)?,
         categories,
         enclosure,
     })
 }
 
-fn read_categories(t: &Table, ctx: &str) -> mlua::Result<Vec<String>> {
+fn read_categories(cost: &mut Cost<'_>, t: &Table, ctx: &str) -> mlua::Result<Vec<String>> {
     let list = match t.get::<Value>("categories")? {
         Value::Nil => return Ok(Vec::new()),
         Value::Table(list) => list,
@@ -228,11 +304,14 @@ fn read_categories(t: &Table, ctx: &str) -> mlua::Result<Vec<String>> {
     let mut categories = Vec::new();
     for c in list.sequence_values::<Value>() {
         match c? {
-            Value::String(s) => categories.push(
-                s.to_str()
-                    .map_err(|e| Error::runtime(format!("{ctx}.categories: {e}")))?
-                    .to_string(),
-            ),
+            Value::String(s) => {
+                let text = s
+                    .to_str()
+                    .map_err(|e| Error::runtime(format!("{ctx}.categories: {e}")))?;
+                // One string may be listed any number of times.
+                cost.meter.add(size_of::<String>())?;
+                categories.push(cost.copy(&text)?);
+            }
             other => {
                 return Err(Error::runtime(format!(
                     "{ctx}.categories must contain strings, got {}",
@@ -244,7 +323,7 @@ fn read_categories(t: &Table, ctx: &str) -> mlua::Result<Vec<String>> {
     Ok(categories)
 }
 
-fn read_enclosure(t: &Table, ctx: &str) -> mlua::Result<Option<Enclosure>> {
+fn read_enclosure(cost: &mut Cost<'_>, t: &Table, ctx: &str) -> mlua::Result<Option<Enclosure>> {
     let e = match t.get::<Value>("enclosure")? {
         Value::Nil => return Ok(None),
         Value::Table(e) => e,
@@ -257,8 +336,8 @@ fn read_enclosure(t: &Table, ctx: &str) -> mlua::Result<Option<Enclosure>> {
     };
     let ectx = format!("{ctx}.enclosure");
     Ok(Some(Enclosure {
-        url: req_str(&e, "url", &ectx)?,
-        mime: opt_str(&e, "type", &ectx)?,
+        url: req_str(cost, &e, "url", &ectx)?,
+        mime: opt_str(cost, &e, "type", &ectx)?,
         length: argcheck::integer_arg(e.get::<Value>("length")?, &format!("{ectx}.length"), 1)
             .map_err(|err| Error::runtime(err.to_string().replace("argument #1 ", "")))?,
     }))
@@ -605,7 +684,14 @@ fn json_attachment(e: &Enclosure) -> Map<String, serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, xml_escaping};
+
+    #[test]
+    fn xml_escaping_is_what_writing_text_adds() {
+        let text = "a\"'\"'&<>é".repeat(50);
+        let written = quick_xml::escape::escape(text.as_str());
+        assert_eq!(xml_escaping(text.as_bytes()), written.len() - text.len());
+    }
 
     #[test]
     fn clean_drops_illegal_controls_only() {
