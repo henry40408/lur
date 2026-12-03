@@ -95,7 +95,7 @@ pub(crate) fn abort_table(lua: &Lua, ctx: &ServeCtx, abort: Abort<'_>) -> mlua::
         serde_json::Value::String(message.to_owned()),
     );
     if !data.is_nil() {
-        let encoded = json::lua_to_json(&data).map_err(|e| {
+        let encoded = json::lua_to_json(lua, &data).map_err(|e| {
             mlua::Error::runtime(format!("lur.serve.abort: data is not JSON-encodable: {e}"))
         })?;
         body.insert("data".into(), encoded);

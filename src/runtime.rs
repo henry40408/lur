@@ -130,6 +130,79 @@ pub(crate) fn deadline_passed(lua: &Lua) -> bool {
     })
 }
 
+/// The error a run past its deadline raises, from the interrupt or from a
+/// native loop that checked.
+pub(crate) fn deadline_error() -> mlua::Error {
+    mlua::Error::RuntimeError("lur: deadline exceeded".into())
+}
+
+/// For native work: the interrupt only reaches running Lua code.
+pub(crate) fn check_deadline(lua: &Lua) -> mlua::Result<()> {
+    if deadline_passed(lua) {
+        return Err(deadline_error());
+    }
+    Ok(())
+}
+
+/// A bare state whose deadline has already passed.
+#[cfg(test)]
+pub(crate) fn lua_past_deadline() -> Lua {
+    let lua = Lua::new();
+    let deadline = Arc::new(Mutex::new(Some(Instant::now())));
+    lua.set_app_data(VmDeadline(deadline));
+    lua
+}
+
+/// [`check_deadline`] for a loop whose steps are too small to take the
+/// deadline lock on each one: it checks on the first step and every
+/// [`Self::STRIDE`]th after it.
+pub(crate) struct DeadlinePoll<'a> {
+    lua: &'a Lua,
+    steps: u32,
+}
+
+impl<'a> DeadlinePoll<'a> {
+    const STRIDE: u32 = 64;
+    const LONG: usize = 64 * 1024;
+
+    pub(crate) fn new(lua: &'a Lua) -> Self {
+        Self { lua, steps: 0 }
+    }
+
+    pub(crate) fn step(&mut self) -> mlua::Result<()> {
+        let due = self.steps.is_multiple_of(Self::STRIDE);
+        self.steps = self.steps.wrapping_add(1);
+        if due {
+            check_deadline(self.lua)?;
+        }
+        Ok(())
+    }
+
+    /// For a step about to go through `bytes` bytes: a long one is checked on
+    /// its own, since a stride of them adds up.
+    pub(crate) fn check_before_long(&self, bytes: usize) -> mlua::Result<()> {
+        if bytes >= Self::LONG {
+            check_deadline(self.lua)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod deadline_poll_tests {
+    use super::*;
+
+    #[test]
+    fn long_work_is_checked_between_strides() {
+        let lua = lua_past_deadline();
+        let mut poll = DeadlinePoll::new(&lua);
+        assert!(poll.step().is_err(), "the first step checks");
+        assert!(poll.step().is_ok(), "the next one is within the stride");
+        assert!(poll.check_before_long(16).is_ok());
+        assert!(poll.check_before_long(DeadlinePoll::LONG).is_err());
+    }
+}
+
 /// Chunk name of the Lua loop through which mlua drives every async host call
 /// (`mlua::state::raw`); a test pins it so an mlua bump that renames it fails.
 pub(crate) const ASYNC_POLL_SOURCE: &str = "=__mlua_async_poll";
@@ -156,7 +229,7 @@ fn past_deadline(lua: &Lua) -> mlua::Result<VmState> {
     if in_async_poll(lua) {
         Ok(VmState::Continue)
     } else {
-        Err(mlua::Error::RuntimeError("lur: deadline exceeded".into()))
+        Err(deadline_error())
     }
 }
 

@@ -474,6 +474,7 @@ struct Call<'a> {
 
 /// Validates the call (url, policy, method, cache opts) and builds the request.
 fn build_request(
+    lua: &Lua,
     ctx: &Ctx<'_>,
     call: Call<'_>,
 ) -> mlua::Result<(reqwest::Request, Option<CacheOpts>)> {
@@ -503,7 +504,7 @@ fn build_request(
 
     let mut req = ctx.client.request(method, url);
     if let Some(opts) = opts {
-        req = apply_opts(req, &opts)?;
+        req = apply_opts(lua, req, &opts)?;
     }
     let req = req
         .build()
@@ -512,7 +513,7 @@ fn build_request(
 }
 
 async fn do_request(lua: &Lua, ctx: &Ctx<'_>, call: Call<'_>) -> mlua::Result<Table> {
-    let (req, cache) = build_request(ctx, call)?;
+    let (req, cache) = build_request(lua, ctx, call)?;
 
     // `None` also when the request carries credentials the script didn't allow.
     let wants_cache = cache.is_some();
@@ -606,10 +607,14 @@ fn cacheable(raw: &RawResponse) -> bool {
     (200..300).contains(&raw.status) && !raw.headers.iter().any(|(k, _)| k == "set-cookie")
 }
 
-fn apply_opts(req: reqwest::RequestBuilder, opts: &Table) -> mlua::Result<reqwest::RequestBuilder> {
+fn apply_opts(
+    lua: &Lua,
+    req: reqwest::RequestBuilder,
+    opts: &Table,
+) -> mlua::Result<reqwest::RequestBuilder> {
     let req = apply_headers(req, opts)?;
     let req = apply_query(req, opts)?;
-    let mut req = apply_body(req, opts)?;
+    let mut req = apply_body(lua, req, opts)?;
     if let Some(ms) = opts.get::<Option<u64>>("timeout")? {
         req = req.timeout(Duration::from_millis(ms));
     }
@@ -646,7 +651,11 @@ fn apply_query(
 }
 
 /// Applies whichever of `opts.body`, `opts.json` or `opts.form` is given.
-fn apply_body(req: reqwest::RequestBuilder, opts: &Table) -> mlua::Result<reqwest::RequestBuilder> {
+fn apply_body(
+    lua: &Lua,
+    req: reqwest::RequestBuilder,
+    opts: &Table,
+) -> mlua::Result<reqwest::RequestBuilder> {
     let body = opts.get::<Option<mlua::LuaString>>("body")?;
     let json_val = opts.get::<Option<Value>>("json")?;
     let form = match opts.get::<Value>("form")? {
@@ -669,7 +678,7 @@ fn apply_body(req: reqwest::RequestBuilder, opts: &Table) -> mlua::Result<reqwes
         return Ok(req.body(b.as_bytes().to_vec()));
     }
     if let Some(v) = json_val {
-        let json = json::lua_to_json(&v)?;
+        let json = json::lua_to_json(lua, &v)?;
         let bytes = serde_json::to_vec(&json)
             .map_err(|e| Error::runtime(format!("lur.http: encoding opts.json: {e}")))?;
         return Ok(req.header("content-type", "application/json").body(bytes));
@@ -855,7 +864,7 @@ fn set_text_fns(
     res.set("text", text_fn)?;
     let body_h = body.clone();
     let html_fn = lua.create_function(move |lua, ()| {
-        lua.create_userdata(html::parse_document(text_of(&body_h)))
+        lua.create_userdata(html::parse_document(lua, text_of(&body_h))?)
     })?;
     res.set("html", html_fn)?;
     Ok(())

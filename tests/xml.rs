@@ -178,3 +178,18 @@ fn deep_nesting_does_not_overflow() {
         assert(doc:select_one('a'):text() == 'x')
     ");
 }
+
+#[test]
+fn nested_matches_keep_the_order_they_are_first_reached() {
+    run(r#"
+        local doc = lur.xml.parse([[<r><a><x><a><b n="1"/></a></x><b n="2"/></a><a><b n="3"/></a></r>]])
+        local function order(path)
+            local out = {}
+            for _, node in doc:select(path) do out[#out + 1] = node:attr("n") end
+            return table.concat(out, ",")
+        end
+        assert(order("//a//b") == "1,2,3", order("//a//b"))
+        assert(order("//a/b") == "2,1,3", order("//a/b"))
+        assert(order("//*//b") == "1,2,3", order("//*//b"))
+    "#);
+}

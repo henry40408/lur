@@ -39,7 +39,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, MultiValue, Table, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
@@ -49,7 +49,7 @@ use crate::capabilities::raise;
 use crate::capabilities::serve::{
     Abort, AbortSlot, PendingAbort, Registry, ServeCtx, abort_table, status_arg,
 };
-use crate::runtime::{Deadline, RunError, RuntimeConfig, build_lua};
+use crate::runtime::{Deadline, RunError, RuntimeConfig, build_lua, check_deadline};
 
 /// A loaded app: VM pool, route table, cron jobs, and the tokio runtime.
 pub struct Server {
@@ -503,18 +503,15 @@ impl Server {
         let req_table = retry_after_reclaim(&vm.lua, || build_req(&vm.lua, req, &params))
             .map_err(RunError::Script)?;
 
-        match call_handler(
-            vm,
-            handler,
-            req_table,
-            Run {
-                timeout: self.per_event_timeout,
-                in_request: true,
-            },
-        )
-        .await
-        {
-            Ok(values) => response_from(values),
+        // Decoding is part of the run: reading the response table can call back
+        // into the script through `__index`.
+        let call = async { response_from(&vm.lua, handler.call_async(req_table).await?) };
+        let run = Run {
+            timeout: self.per_event_timeout,
+            in_request: true,
+        };
+        match call_handler(vm, call, run).await {
+            Ok(response) => Ok(response),
             Err(CallError::TimedOut) => Ok(timeout_response()),
             Err(CallError::Aborted(a)) => Ok(abort_response(a)),
             Err(CallError::Lua(e)) => Err(RunError::Script(e)),
@@ -533,17 +530,12 @@ impl Server {
         let vm = checked.vm();
         let handler = &vm.cron_handlers[job.id];
         let timeout = job.timeout.or(self.per_event_timeout);
-        match call_handler(
-            vm,
-            handler,
-            (),
-            Run {
-                timeout,
-                in_request: false,
-            },
-        )
-        .await
-        {
+        let call = handler.call_async::<MultiValue>(());
+        let run = Run {
+            timeout,
+            in_request: false,
+        };
+        match call_handler(vm, call, run).await {
             Ok(_) => {}
             Err(CallError::TimedOut) => {
                 warn!("cron[{}]: timed out", job.name);
@@ -729,14 +721,14 @@ struct Run {
     in_request: bool,
 }
 
-/// Run `handler` under the two-layer timeout: the deadline interrupt stops
-/// CPU-bound code, `tokio::time::timeout` drops code parked on async I/O.
-async fn call_handler(
+/// Run `call`, a handler of `vm`, under the two-layer timeout: the deadline
+/// interrupt stops CPU-bound code, `tokio::time::timeout` drops code parked on
+/// async I/O.
+async fn call_handler<T>(
     vm: &Vm,
-    handler: &Function,
-    args: impl IntoLuaMulti,
+    call: impl Future<Output = mlua::Result<T>>,
     run: Run,
-) -> Result<MultiValue, CallError> {
+) -> Result<T, CallError> {
     let Run {
         timeout,
         in_request,
@@ -746,7 +738,6 @@ async fn call_handler(
     let at = timeout.map(|d| Instant::now() + d);
     *vm.deadline.lock().expect("deadline mutex poisoned") = at;
 
-    let call = handler.call_async::<MultiValue>(args);
     let outcome = crate::runtime::with_timeout(&vm.lua, &vm.deadline, timeout, call).await;
 
     *vm.deadline.lock().expect("deadline mutex poisoned") = None;
@@ -780,11 +771,11 @@ fn arm_vm(vm: &Vm, in_request: bool) {
 
 /// `outcome` of `with_timeout`: `Err(())` is the async timeout; a script error
 /// past `at` is the deadline interrupt; one matching `pending` is an abort.
-fn classify_outcome(
-    outcome: Result<mlua::Result<MultiValue>, ()>,
+fn classify_outcome<T>(
+    outcome: Result<mlua::Result<T>, ()>,
     at: Option<Instant>,
     pending: Option<PendingAbort>,
-) -> Result<MultiValue, CallError> {
+) -> Result<T, CallError> {
     match outcome {
         Err(()) => Err(CallError::TimedOut),
         Ok(Ok(values)) => Ok(values),
@@ -817,7 +808,7 @@ fn retry_after_reclaim<T>(lua: &Lua, step: impl Fn() -> mlua::Result<T>) -> mlua
 }
 
 /// A timeout or out-of-memory error leaves garbage worth collecting now.
-fn needs_reclaim(result: &Result<MultiValue, CallError>) -> bool {
+fn needs_reclaim<T>(result: &Result<T, CallError>) -> bool {
     match result {
         Err(CallError::TimedOut) => true,
         Err(CallError::Lua(e)) => crate::runtime::is_memory_error(e),
@@ -1652,39 +1643,35 @@ fn percent_decode(input: &[u8], plus_as_space: bool) -> Vec<u8> {
 
 /// The first value must be a table; `status` defaults to 200 (must be in
 /// `100..=599`), `body` to empty.
-fn response_from(values: MultiValue) -> Result<Response, RunError> {
+fn response_from(lua: &Lua, values: MultiValue) -> mlua::Result<Response> {
     let Some(Value::Table(table)) = values.into_iter().next() else {
-        return Err(RunError::Script(mlua::Error::RuntimeError(
+        return Err(mlua::Error::RuntimeError(
             "handler must return a table { status, headers, body }".into(),
-        )));
+        ));
     };
 
     // `as u16` would silently wrap an out-of-range status into a valid-looking
     // code on the wire (-1 → 65535, 65736 → 200), so validate instead.
-    let status_raw = table
-        .get::<Option<i64>>("status")
-        .map_err(RunError::Script)?
-        .unwrap_or(200);
+    let status_raw = table.get::<Option<i64>>("status")?.unwrap_or(200);
     let status = u16::try_from(status_raw)
         .ok()
         .filter(|s| (100..=599).contains(s))
         .ok_or_else(|| {
-            RunError::Script(mlua::Error::RuntimeError(format!(
+            mlua::Error::RuntimeError(format!(
                 "handler returned invalid HTTP status {status_raw}; must be in 100..=599"
-            )))
+            ))
         })?;
     let body = table
-        .get::<Option<mlua::LuaString>>("body")
-        .map_err(RunError::Script)?
+        .get::<Option<mlua::LuaString>>("body")?
         .map_or_default(|s| s.as_bytes().to_vec());
-    let headers = match table.get::<Value>("headers").map_err(RunError::Script)? {
+    let headers = match table.get::<Value>("headers")? {
         Value::Nil => Vec::new(),
-        Value::Table(t) => headers_from(&t).map_err(RunError::Script)?,
+        Value::Table(t) => headers_from(lua, &t)?,
         other => {
-            return Err(RunError::Script(mlua::Error::RuntimeError(format!(
+            return Err(mlua::Error::RuntimeError(format!(
                 "response headers must be a table, got {}",
                 other.type_name()
-            ))));
+            )));
         }
     };
 
@@ -1698,8 +1685,9 @@ fn response_from(values: MultiValue) -> Result<Response, RunError> {
 /// `{ [name] = value | { value, ... } }` → flat pairs, array order kept.
 /// Invalid names/values (incl. CR/LF) error, so a bad header is a 500 rather
 /// than a split response. Framing headers are hyper's job: a handler-set
-/// `Content-Length` could disagree with the body.
-fn headers_from(table: &mlua::Table) -> mlua::Result<Vec<(HeaderName, HeaderValue)>> {
+/// `Content-Length` could disagree with the body. Each value is checked against
+/// the deadline: one array or string listed many times is copied every time.
+fn headers_from(lua: &Lua, table: &mlua::Table) -> mlua::Result<Vec<(HeaderName, HeaderValue)>> {
     let err = |msg: String| mlua::Error::RuntimeError(format!("response headers: {msg}"));
     let mut out = Vec::new();
     for pair in table.pairs::<Value, Value>() {
@@ -1717,6 +1705,7 @@ fn headers_from(table: &mlua::Table) -> mlua::Result<Vec<(HeaderName, HeaderValu
         }
         let parse = |v: &Value| match v {
             Value::String(s) => {
+                check_deadline(lua)?;
                 HeaderValue::from_bytes(&s.as_bytes()).map_err(|e| err(format!("{e} for {name}")))
             }
             other => Err(err(format!(
@@ -1743,6 +1732,16 @@ fn headers_from(table: &mlua::Table) -> mlua::Result<Vec<(HeaderName, HeaderValu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::lua_past_deadline;
+
+    #[test]
+    fn header_values_are_not_copied_past_the_deadline() {
+        let lua = lua_past_deadline();
+        let headers = lua.create_table().unwrap();
+        headers.set("x-a", vec!["one", "two"]).unwrap();
+        let err = headers_from(&lua, &headers).unwrap_err();
+        assert!(err.to_string().contains("deadline exceeded"), "{err}");
+    }
 
     /// The first fire of `spec` after Thursday 2026-01-01T00:00:00Z.
     fn first_fire(spec: &str) -> String {
