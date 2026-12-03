@@ -23,8 +23,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ego_tree::NodeId;
 use mlua::{Error, Lua, Table, UserData, UserDataMethods, Value, Variadic};
@@ -33,6 +33,7 @@ use scraper::{ElementRef, Html, Selector};
 use crate::capabilities::argcheck;
 use crate::runtime::RunError;
 
+mod nesting;
 mod sanitize;
 
 /// Parsed documents kept per thread.
@@ -48,6 +49,7 @@ thread_local! {
 struct Source {
     id: u64,
     text: Box<str>,
+    depth: OnceLock<usize>,
 }
 
 impl Source {
@@ -64,6 +66,13 @@ impl Source {
             cache.truncate(CACHE_SLOTS);
             html
         })
+    }
+
+    /// How deeply the elements nest, counted once.
+    fn depth(&self) -> usize {
+        *self
+            .depth
+            .get_or_init(|| nesting::element_depth(&self.tree()))
     }
 }
 
@@ -98,6 +107,7 @@ impl Node {
     fn select(&self, css: &str, first_only: bool) -> mlua::Result<Vec<Node>> {
         let selector = Selector::parse(css)
             .map_err(|e| Error::runtime(format!("lur.html: invalid selector '{css}': {e}")))?;
+        nesting::check(&selector, || self.source.depth())?;
         self.with_element(|html, el| {
             let ids = |iter: &mut dyn Iterator<Item = ElementRef<'_>>| -> Vec<Node> {
                 let found = iter.map(|e| self.derive(e.id()));
@@ -268,6 +278,7 @@ pub(crate) fn parse_document(text: String) -> Node {
     let source = Arc::new(Source {
         id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
         text: text.into_boxed_str(),
+        depth: OnceLock::new(),
     });
     let root = source.tree().tree.root().id();
     Node { source, id: root }

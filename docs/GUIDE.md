@@ -282,6 +282,16 @@ assert(doc:select_one("li.a"):text({ trim = true }) == "one")
 assert(doc:text("p") == nil)
 ```
 
+A selector using `:has` raises on a document whose elements, `<html>` and `<body>`
+included, nest more than 1024 deep. `pcall` catches it, and the document can still be
+queried without `:has`.
+
+```lua
+local deep = lur.html.parse(string.rep("<object>", 2000) .. "<span></span>")
+assert(not pcall(function() return deep:select("object:has(span)") end))
+assert(#deep:select("span") == 1)
+```
+
 `lur.html.sanitize(html, opts?) → string` strips scripts, styles, event handlers and
 unsafe URLs with `ammonia`'s allowlist.
 
