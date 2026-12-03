@@ -1079,6 +1079,13 @@ Only under `lur serve`; handlers are registered once at load time. On `SIGTERM` 
 `SIGINT`, in-flight requests and cron runs drain within `--shutdown-grace`. The examples
 below are loaded together as one app and driven with requests by the test suite.
 
+A client that stalls, sending its request or reading the response, or that leaves a
+connection idle, is disconnected after `--client-timeout` (default `30s`, `0` = no limit).
+A very slow reader of a large response counts as stalled, and a reverse proxy in front
+should drop idle upstream connections sooner than this; see
+[Server mode](../README.md#server-mode-lur-serve). When every VM is busy, a request waits for one for at most `--timeout`, then gets a `503`;
+the handler has the whole of `--timeout` once it runs.
+
 Every request and cron run starts from the globals the app left at load, so a global
 written during one run is gone in the next. A table or local created at load is not copied:
 keep request data out of it, and share state through `lur.state` or `lur.kv`.

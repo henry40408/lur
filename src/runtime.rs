@@ -57,6 +57,7 @@ impl From<mlua::Error> for RunError {
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 10_000;
+pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 30_000;
 
 /// Fields marked *serve* are ignored in one-shot mode.
 #[derive(Clone, Debug)]
@@ -74,9 +75,13 @@ pub struct RuntimeConfig {
     pub db_path: Option<PathBuf>,
     /// *serve*: VM pool size, which caps concurrent handlers.
     pub pool_size: usize,
-    /// *serve*: per-request limit (a timed-out request gets a 503); also the
-    /// default for cron jobs without their own `timeout`.
+    /// *serve*: how long a request may wait for a VM, and then how long its handler
+    /// may run (either gives a 503); the latter is also the default for cron jobs
+    /// without their own `timeout`.
     pub per_event_timeout: Option<Duration>,
+    /// *serve*: how long a client may take over a request head, pause in a body, or
+    /// leave a response write blocked, before it is disconnected; `None` waits for ever.
+    pub client_timeout: Option<Duration>,
     /// Shared by every VM built from this config so `lur.state` spans the pool.
     pub state: Arc<crate::capabilities::state::StateStore>,
     /// Shared by every VM built from this config so `opts.cache` spans the pool.
@@ -103,6 +108,7 @@ impl Default for RuntimeConfig {
             db_path: None,
             pool_size: 1,
             per_event_timeout: None,
+            client_timeout: Some(Duration::from_millis(DEFAULT_CLIENT_TIMEOUT_MS)),
             state: Arc::new(crate::capabilities::state::StateStore::default()),
             http_cache: Arc::default(),
             replacers: Arc::default(),

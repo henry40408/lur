@@ -159,7 +159,8 @@ Exit status: the script's top-level `return` sets it (a number as-is, `nil`/`fal
 | --- | --- | --- | --- |
 | `--bind` | ADDR | `127.0.0.1:8080` | Listener address (env `BIND`; the container image sets `0.0.0.0:8080`). |
 | `--pool-size` | N | CPU count | Pre-warmed VMs; caps concurrent requests. |
-| `--timeout` | DURATION | none | Per-request limit; timeout → `503`. |
+| `--timeout` | DURATION | none | Limit on a request's wait for a free VM, and again on its handler; exceeding either → `503`. |
+| `--client-timeout` | DURATION | `30s` | How long a client may stall before it is disconnected (see [Server mode](#server-mode-lur-serve)); `0` = no limit. |
 | `--max-body` | SIZE | none | Max request body; larger → `413`. |
 | `--shutdown-grace` | DURATION | `10s` | Drain window on `SIGTERM`/`SIGINT`. |
 | `--log-format` | `full`/`compact`/`pretty`/`json` | `full` | Log format (env `LOG_FORMAT`). Filter with `RUST_LOG` (default `error,lur=info`). |
@@ -857,6 +858,23 @@ Process-wide state shared across the VM pool, primitives only.
 Handlers are registered once at load time. On `SIGTERM`/`SIGINT`, in-flight requests and
 cron runs drain within `--shutdown-grace`.
 
+- **A client that stalls is disconnected** after `--client-timeout`; the time a handler
+  takes does not count.
+  - A request head must arrive in full within it, counted from when the server starts
+    waiting, so it also closes an idle keep-alive connection. Behind a reverse proxy, set
+    it above the proxy's idle timeout for upstream connections, or the proxy may reuse a
+    connection just as it is closed.
+  - A request body may take longer as long as it never pauses for that long; a stalled one
+    gets a `408` and the handler does not run.
+  - A response may take longer too, but is cut off if one write stays blocked that long.
+    A blocked write resumes only once the client has taken a good part of the socket's send
+    buffer, so a very slow reader is cut off even while reading (on Linux, 25 KiB/s can be
+    too slow at `30s`). Raise the limit for slow clients and large downloads.
+- **A request waits for a free VM** when all `--pool-size` of them are busy: for at most
+  `--timeout` (then `503`, without running the handler), or without limit if that is unset.
+  The handler then has the whole of `--timeout`.
+- If a connection cannot be accepted, for example because the process is out of file
+  descriptors, the server logs it and tries again.
 - **Globals are per call.** Every request and cron run starts from the globals `app.lua`
   left at load. Within a run, all functions see the same globals; what the run writes to a
   global is gone before the next.

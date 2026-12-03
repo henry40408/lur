@@ -20,6 +20,10 @@ fn wait_until_up(addr: &str) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(stream) = TcpStream::connect(addr) {
+            // So that a server that stops answering fails the test instead of hanging it.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
             return stream;
         }
         assert!(Instant::now() < deadline, "server never came up at {addr}");
@@ -354,4 +358,195 @@ fn serve_writes_handler_response_headers() {
     let bad = request("/bad");
     assert!(bad.starts_with("HTTP/1.1 500"), "{bad:?}");
     assert!(!bad.contains("X-Injected"), "{bad:?}");
+}
+
+/// Reads until the server closes the connection, giving up long after any limit a test
+/// sets. A reset counts as closed.
+fn read_until_closed(stream: &mut TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut received = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return received,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return received,
+            Err(e) => panic!("the server kept the connection open: {e}"),
+        }
+    }
+}
+
+fn send(addr: &str, bytes: &str) -> TcpStream {
+    let mut stream = wait_until_up(addr);
+    stream.write_all(bytes.as_bytes()).unwrap();
+    stream
+}
+
+const ECHO_LENGTH: &str = "lur.serve.http('POST', '/u', function(req)\n\
+                           \treturn { body = 'reached ' .. #req.body }\n\
+                           end)";
+
+#[test]
+fn a_client_that_never_finishes_its_request_head_is_disconnected() {
+    let (addr, _reaper, _dir) = spawn_server_args(ECHO_LENGTH, &["--client-timeout", "500ms"]);
+
+    let mut stream = send(&addr, "GET / HTTP/1.1\r\n");
+
+    assert_eq!(read_until_closed(&mut stream), b"");
+}
+
+#[test]
+fn an_idle_keep_alive_connection_is_closed_after_the_client_timeout() {
+    let (addr, _reaper, _dir) = spawn_server_args(ECHO_LENGTH, &["--client-timeout", "500ms"]);
+
+    let mut stream = send(
+        &addr,
+        "POST /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+    );
+
+    let received = String::from_utf8(read_until_closed(&mut stream)).unwrap();
+    assert!(received.ends_with("reached 2"), "{received:?}");
+}
+
+#[test]
+fn a_request_body_that_stops_arriving_gets_a_408_without_running_the_handler() {
+    let (addr, _reaper, _dir) = spawn_server_args(ECHO_LENGTH, &["--client-timeout", "500ms"]);
+
+    let mut stream = send(
+        &addr,
+        "POST /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\na",
+    );
+
+    let received = String::from_utf8(read_until_closed(&mut stream)).unwrap();
+    assert!(received.starts_with("HTTP/1.1 408"), "{received:?}");
+    assert!(!received.contains("reached"), "{received:?}");
+}
+
+#[test]
+fn a_request_body_that_keeps_arriving_may_take_longer_than_the_client_timeout() {
+    let (addr, _reaper, _dir) = spawn_server_args(ECHO_LENGTH, &["--client-timeout", "2s"]);
+
+    let mut stream = send(
+        &addr,
+        "POST /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+    );
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(600));
+        stream.write_all(b"a").unwrap();
+    }
+
+    let received = String::from_utf8(read_until_closed(&mut stream)).unwrap();
+    assert!(received.ends_with("reached 5"), "{received:?}");
+}
+
+#[test]
+fn a_handler_may_run_longer_than_the_client_timeout() {
+    let (addr, _reaper, _dir) = spawn_server_args(
+        "lur.serve.http('GET', '/slow', function()\n\
+         \tlur.async.sleep(900)\n\
+         \treturn { body = 'done' }\n\
+         end)",
+        &["--client-timeout", "300ms"],
+    );
+
+    let response = round_trip(
+        &addr,
+        "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert!(response.ends_with("done"), "{response:?}");
+}
+
+#[test]
+fn a_client_that_stops_reading_a_response_is_disconnected() {
+    // Far more than the socket buffers hold, so the server's writes block.
+    const BODY: usize = 32 * 1024 * 1024;
+    let (addr, _reaper, _dir) = spawn_server_args(
+        &format!(
+            "lur.serve.http('GET', '/big', function() return {{ body = string.rep('x', {BODY}) }} end)"
+        ),
+        &["--client-timeout", "500ms"],
+    );
+
+    let mut stream = send(
+        &addr,
+        "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+    std::thread::sleep(Duration::from_secs(2));
+
+    let rest = read_until_closed(&mut stream).len();
+    assert!(rest < BODY, "the whole response was still delivered");
+}
+
+#[test]
+fn a_zero_client_timeout_waits_for_ever() {
+    let (addr, _reaper, _dir) = spawn_server_args(ECHO_LENGTH, &["--client-timeout", "0"]);
+
+    let mut stream = send(&addr, "POST /u HTTP/1.1\r\n");
+    std::thread::sleep(Duration::from_secs(1));
+    stream
+        .write_all(b"Host: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .unwrap();
+
+    let received = String::from_utf8(read_until_closed(&mut stream)).unwrap();
+    assert!(received.ends_with("reached 0"), "{received:?}");
+}
+
+#[test]
+fn the_wait_for_a_vm_is_limited_apart_from_the_handler() {
+    let (addr, _reaper, _dir) = spawn_server_args(
+        "lur.serve.http('GET', '/slow', function()\n\
+         \tlur.async.sleep(1400)\n\
+         \treturn { body = 'done' }\n\
+         end)",
+        &["--pool-size", "1", "--timeout", "2s"],
+    );
+    drop(wait_until_up(&addr));
+
+    let request = "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut statuses: Vec<String> = std::thread::scope(|scope| {
+        let all = [(), (), ()].map(|()| scope.spawn(|| round_trip(&addr, request)));
+        all.into_iter()
+            .map(|t| t.join().unwrap()[..12].to_owned())
+            .collect()
+    });
+    statuses.sort();
+
+    // The second waits 1.4 s and still has the whole limit to run; the third would
+    // have to wait 2.8 s.
+    assert_eq!(statuses, ["HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 503"]);
+}
+
+#[test]
+fn running_out_of_file_descriptors_does_not_stop_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.lua");
+    std::fs::write(&app, ECHO_LENGTH).unwrap();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let child = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(assert_cmd::cargo::cargo_bin("lur"))
+        .args(["serve", "--pool-size", "1", "--bind", &addr])
+        .arg(&app)
+        .spawn()
+        .expect("spawn lur serve");
+    let mut server = Reaper(child);
+    drop(wait_until_up(&addr));
+
+    // More clients than the server has descriptors for; the rest wait to be accepted.
+    let held: Vec<TcpStream> = (0..80).map(|_| send(&addr, "GET / HTTP/1.1\r\n")).collect();
+    let exited = server.wait_within(Duration::from_secs(1));
+    assert!(exited.is_none(), "the server exited: {exited:?}");
+    drop(held);
+
+    let response = round_trip(
+        &addr,
+        "POST /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.ends_with("reached 0"), "{response:?}");
 }
