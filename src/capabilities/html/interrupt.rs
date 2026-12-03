@@ -22,7 +22,7 @@ pub(super) fn parse_document(lua: &Lua, text: &str) -> mlua::Result<Html> {
         ParseOpts::default(),
     )
     .from_utf8()
-    .read_from(&mut DeadlineReader::new(lua, text.as_bytes()))
+    .read_from(&mut DeadlineReader::new(lua, text))
     .map_err(|_expired| deadline_error())
 }
 
@@ -64,20 +64,43 @@ pub(super) fn collect(
 /// Input for a parser that reads until the end, and fails past the deadline.
 pub(super) struct DeadlineReader<'a> {
     lua: &'a Lua,
-    rest: &'a [u8],
+    text: &'a str,
+    read: usize,
 }
 
 impl<'a> DeadlineReader<'a> {
-    pub(super) fn new(lua: &'a Lua, input: &'a [u8]) -> Self {
-        Self { lua, rest: input }
+    pub(super) fn new(lua: &'a Lua, text: &'a str) -> Self {
+        Self { lua, text, read: 0 }
     }
 }
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         check_deadline(self.lua).map_err(|_passed| expired())?;
-        self.rest.read(buf)
+        let end = read_end(self.text, self.read, buf.len());
+        let count = end - self.read;
+        buf[..count].copy_from_slice(&self.text.as_bytes()[self.read..end]);
+        self.read = end;
+        Ok(count)
     }
+}
+
+/// Where a read that starts `from` bytes into `text` and holds `room` bytes
+/// ends: between characters, and not before a U+FEFF, which the tokenizer takes
+/// for a byte order mark and drops wherever a piece begins with one. A run of
+/// them longer than a read loses some all the same.
+fn read_end(text: &str, from: usize, room: usize) -> usize {
+    let fits = from.saturating_add(room).min(text.len());
+    let whole = text.floor_char_boundary(fits);
+    // No room for even one character.
+    if whole <= from {
+        return fits;
+    }
+    let mut end = whole;
+    while end > from && text.as_bytes()[end..].starts_with("\u{feff}".as_bytes()) {
+        end = text.floor_char_boundary(end - 1);
+    }
+    if end > from { end } else { whole }
 }
 
 pub(super) struct DeadlineWriter<'a> {
@@ -119,6 +142,24 @@ mod tests {
             .filter(|at| PIECE.is_char_boundary(*at))
             .step_by(3)
             .map(|at| format!("{}{PIECE}", "x".repeat(4096 - at)))
+    }
+
+    /// A U+FEFF where a read of 4 KiB would begin, or would cut it in two.
+    fn marked() -> impl Iterator<Item = String> {
+        (4093..=4096).map(|at| format!("{}\u{feff}b", "a".repeat(at)))
+    }
+
+    #[test]
+    fn a_u_feff_inside_the_text_survives_reading_in_pieces() {
+        let lua = Lua::new();
+        for page in marked() {
+            let ours = parse_document(&lua, &page).unwrap();
+            assert_eq!(ours.tree, Html::parse_document(&page).tree);
+            let sanitizer = ammonia::Builder::default();
+            let reader = DeadlineReader::new(&lua, &page);
+            let ours = sanitizer.clean_from_reader(reader).unwrap();
+            assert_eq!(ours.to_string(), sanitizer.clean(&page).to_string());
+        }
     }
 
     #[test]

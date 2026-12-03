@@ -44,7 +44,7 @@ pub fn install(lua: &Lua, html: &Table) -> Result<(), RunError> {
             builder.url_relative(UrlRelative::RewriteWithBase(parse_base(&base)?));
         }
         let clean = builder
-            .clean_from_reader(DeadlineReader::new(lua, text.as_bytes()))
+            .clean_from_reader(DeadlineReader::new(lua, &text))
             .map_err(|_expired| deadline_error())?;
         interrupt::collect(lua, |out| clean.write_to(out))
     })?;
