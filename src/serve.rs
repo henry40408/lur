@@ -1194,7 +1194,7 @@ fn read_fn(lua: &mlua::Lua, state: &Arc<Mutex<BodyStream>>) -> mlua::Result<mlua
         if st.cursor >= st.body.len() && n > 0 {
             return Ok(Value::Nil);
         }
-        let end = (st.cursor + n).min(st.body.len());
+        let end = st.cursor.saturating_add(n).min(st.body.len());
         let chunk = lua.create_string(&st.body[st.cursor..end])?;
         st.cursor = end;
         Ok(Value::String(chunk))

@@ -201,7 +201,8 @@ env      = ["API_KEY", "DEBUG"]
 Each `[allow]` value is an array of strings, and each `fs_read` or `fs_write` entry is an
 absolute path, `~`, or a path starting with `~/`. A value of the wrong type or a relative
 path is a startup error under any profile; a relative path given as a flag still resolves
-against the working directory. Unknown keys are ignored.
+against the working directory. An unknown key, at the top level or in `[allow]`, is a startup
+error too, so a misspelled grant (`fs_raed`) fails loudly instead of granting nothing.
 
 `XDG_CONFIG_HOME` and `HOME` count only when they hold an absolute path; an empty or
 relative value is ignored, so `lur` never picks up a config from the working directory
@@ -591,6 +592,11 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
   escape either.
 - A symlink put in place of a file granted by name, after startup, is not followed to a file
   the policy does not grant.
+- `read` takes regular files only, and no more than `--memory` bytes when that limit is set.
+  A FIFO, a device or a directory is an error, because reading one can wait without end, and
+  `--timeout` cannot interrupt the wait. `write` takes regular files and character devices
+  such as `/dev/null`; a FIFO or any other pipe is an error, including `/dev/stdout` when
+  output is piped (use `lur.stdout.write`).
 - Hard links are not detected. Whoever can write to a granted directory, or to the directory
   holding a granted file, can put a hard link there to another file on the same filesystem,
   and `lur.fs` then treats it as granted. Linux limits who may create such a link when
@@ -603,7 +609,7 @@ print(ok, err.issues[1].message)           -- false   must be <= 10
 
 | `opts` | Type | Meaning |
 | --- | --- | --- |
-| `headers` | table | request headers |
+| `headers` | table | request headers (at most 1000) |
 | `query` | table | query parameters |
 | `body` / `json` / `form` | one of | raw body, JSON-encoded value, or a flat table of string/number/boolean (url-encoded with sorted keys; `Content-Type` set unless `headers` has one) |
 | `timeout` | ms | per-request timeout; no default of its own (the global `--timeout` still applies) |
@@ -665,7 +671,8 @@ native to the backend.
 | `query(sql, ...params)` | rows (tables keyed by column) | |
 | `tx(fn, opts?)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
-- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
+- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding. SQLite also
+  binds `$1, $2, …` by position, but `$0` is an error, and so is a NUL byte in the SQL text.
 - **Postgres parameter types** — each call sends a value as the type it has in Lua: whole
   numbers as `int8`, other numbers as `float8`, booleans as `bool`, strings as `text`
   (`bytea` if not valid UTF-8), and `nil`/`lur.null` as `text`. Postgres converts or

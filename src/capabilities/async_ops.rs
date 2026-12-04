@@ -175,8 +175,9 @@ pub fn install(
 
 fn build(lua: &Lua, factory: &Function, max_concurrency: Option<usize>) -> mlua::Result<Table> {
     // Zero would park every task until the timeout; clamp for library callers
-    // (the CLI rejects it earlier).
-    let max_concurrency = max_concurrency.map(|n| n.max(1));
+    // (the CLI rejects it earlier). A semaphore panics above `MAX_PERMITS`, a
+    // limit no run can reach, so the clamp changes nothing observable.
+    let max_concurrency = max_concurrency.map(|n| n.clamp(1, Semaphore::MAX_PERMITS));
     let limits = Limits {
         sem: max_concurrency.map(|n| Arc::new(Semaphore::new(n))),
         cap: max_concurrency.unwrap_or(usize::MAX),

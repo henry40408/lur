@@ -37,7 +37,7 @@ One binary, two modes, one shared core:
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. |
+| `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. Writes with `report!`, never `eprintln!`/`print!`, which panic on a closed pipe. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
 | `src/host_memory.rs` | Per-VM budget for memory native code holds outside the Luau heap: `Meter`, `Charge`. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
@@ -57,6 +57,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
 | `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. These two modules hold all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
 ## Shared core: `build_lua`
 
@@ -195,6 +196,13 @@ grants nothing; `loose()` grants everything. Enforced at each capability:
   symlink. Known limitation: hard links are not detected, so a file linked into a granted
   place is granted. Rejected: refusing files with more than one link, which also refuses
   files that are hard-linked on purpose (package stores, deduplicated trees).
+  The open passes `O_NONBLOCK` and `fstat` then decides: `read` takes only a regular file of
+  at most `memory_limit` bytes (checked on the size and again on the bytes read, since a file
+  can grow); `write` takes a regular file or a character device, and clears the flag before
+  writing, because a terminal honours it and would fail partway. These calls block in a
+  syscall, so neither timeout layer can interrupt them, and a FIFO's open or a device's read
+  would wait for good. Rejected: running the call on a thread so the timeout can abandon it,
+  which leaves the thread and the file open for as long as the wait lasts.
 - **`lur.http`** checks every request and redirect hop against the net allowlist, uses a DNS
   resolver rejecting loopback/private/link-local IPs unless `--allow-private` (SSRF guard),
   caps a call at 10 requests (redirects included) and the buffered body (`--max-http-body`),
@@ -879,7 +887,9 @@ literal path.
 
 `Config::parse` refuses a known `[allow]` key of the wrong type, because dropping it would
 hide the mistake, and a relative fs path, which would grant a different place in each
-working directory. Flag paths are relative to the working directory, as the user typing
+working directory. It also refuses an unknown key (top level or `[allow]`): a typo would
+drop its grant, and the config is a policy file, so a restriction added by a newer `lur`
+must not be silently ignored by an older one. The error names the keys, never the values. Flag paths are relative to the working directory, as the user typing
 them expects.
 
 ## Tests & CI

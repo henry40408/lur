@@ -14,6 +14,7 @@
 mod cancel;
 mod lockdown;
 mod session;
+mod sqlx_defects;
 mod transaction;
 
 use std::future::Future;
@@ -277,6 +278,7 @@ impl SqliteBackend {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<super::ExecResult> {
+        sqlx_defects::refuse_sqlx_defects(&sql)?;
         // Validate binds once (non-retryable), then retry the execute.
         let _ = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?;
         let res = retry_busy(|| async {
@@ -298,6 +300,7 @@ impl SqliteBackend {
         sql: String,
         params: Vec<Value>,
     ) -> mlua::Result<Table> {
+        sqlx_defects::refuse_sqlx_defects(&sql)?;
         let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &params)?;
         let rows = cancel::fetch_all(&self.pool, query)
             .await
@@ -779,6 +782,7 @@ async fn commit_checked(mut tx: PinnedTransaction) -> mlua::Result<()> {
 
 /// A script's statement inside a transaction.
 fn tx_query<'q>(sql: &'q str, params: &[Value]) -> mlua::Result<Query<'q>> {
+    sqlx_defects::refuse_sqlx_defects(sql)?;
     let query = sqlx::query(sqlx::AssertSqlSafe(sql));
     Ok(bind_all(query, params)?.persistent(transaction::may_be_cached(sql)))
 }

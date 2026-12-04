@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions};
 use thiserror::Error;
@@ -204,23 +204,95 @@ pub struct Beneath {
 }
 
 impl Beneath {
-    pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        let mut data = Vec::new();
-        // The `std` file sizes the buffer from its metadata before reading.
-        self.open(OpenOptions::new().read(true))?
-            .into_std()
-            .read_to_end(&mut data)?;
-        Ok(data)
+    /// The whole file. It must be a regular file of at most `max_len` bytes. A FIFO has no end
+    /// to wait for and a device like `/dev/zero` has none to stop at, and neither wait ends at
+    /// `--timeout`.
+    pub fn read(&self, max_len: Option<usize>) -> std::io::Result<Vec<u8>> {
+        let file = self.open(OpenOptions::new().read(true))?.into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(not_a_regular_file());
+        }
+        read_at_most(file, metadata.len(), max_len)
     }
 
+    /// Writes a regular file, or a character device such as `/dev/null`.
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        self.open(OpenOptions::new().write(true).create(true).truncate(true))?
-            .write_all(data)
+        let mut file = self
+            .open(OpenOptions::new().write(true).create(true).truncate(true))?
+            .into_std();
+        let kind = file.metadata()?.file_type();
+        if !kind.is_file() && !is_character_device(kind) {
+            return Err(not_a_regular_file());
+        }
+        make_blocking(&file)?;
+        file.write_all(data)
     }
 
+    /// Opens without waiting: opening a FIFO otherwise waits for its other end, however long
+    /// that takes.
     fn open(&self, options: &mut OpenOptions) -> std::io::Result<File> {
-        self.dir.open_with(&self.rel, options.follow(self.follow))
+        self.dir
+            .open_with(&self.rel, options.nonblock(true).follow(self.follow))
     }
+}
+
+/// `source` to its end, refused if that is more than `max_len` bytes. `stated_len` refuses a
+/// long file without reading it, but a file can grow, so the read has its own bound.
+fn read_at_most(
+    source: impl Read,
+    stated_len: u64,
+    max_len: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let limit = max_len.map_or(u64::MAX, |max| max as u64);
+    if stated_len > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(usize::try_from(stated_len).unwrap_or(usize::MAX))?;
+    source
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
+
+/// Undoes the non-blocking open before a write: a terminal honours the flag and would fail
+/// partway through.
+#[cfg(unix)]
+fn make_blocking(file: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    fcntl_setfl(file, fcntl_getfl(file)? - OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_blocking(_: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_character_device(kind: std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    kind.is_char_device()
+}
+
+#[cfg(not(unix))]
+fn is_character_device(_: std::fs::FileType) -> bool {
+    false
+}
+
+fn not_a_regular_file() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")
+}
+
+fn too_large() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "file is larger than the memory limit",
+    )
 }
 
 #[derive(Debug, Error)]
@@ -551,7 +623,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
         std::fs::write(outside.path().join("f"), b"leaked").unwrap();
 
-        assert!(file.read().is_err());
+        assert!(file.read(None).is_err());
     }
 
     #[test]
@@ -563,7 +635,7 @@ mod tests {
         std::fs::write(&b, b"b").unwrap();
 
         let p = Policy::from_roots(std::slice::from_ref(&a), &[]).unwrap();
-        assert_eq!(p.open_read(&a).unwrap().read().unwrap(), b"a");
+        assert_eq!(p.open_read(&a).unwrap().read(None).unwrap(), b"a");
         assert!(matches!(p.open_read(&b), Err(PolicyError::Denied { .. })));
     }
 
@@ -592,7 +664,7 @@ mod tests {
         let file = p.open_read(&granted).unwrap(); // check passes here
         replace_with_symlink(&granted, "sibling");
 
-        assert!(file.read().is_err());
+        assert!(file.read(None).is_err());
     }
 
     #[cfg(unix)]
@@ -631,13 +703,13 @@ mod tests {
         std::fs::write(&replacement, b"replacement").unwrap();
         std::fs::rename(replacement, &granted).unwrap();
         assert_eq!(
-            p.open_read(&granted).unwrap().read().unwrap(),
+            p.open_read(&granted).unwrap().read(None).unwrap(),
             b"replacement"
         );
 
         std::fs::remove_file(&granted).unwrap();
         p.open_write(&granted).unwrap().write(b"again").unwrap();
-        assert_eq!(p.open_read(&granted).unwrap().read().unwrap(), b"again");
+        assert_eq!(p.open_read(&granted).unwrap().read(None).unwrap(), b"again");
     }
 
     #[cfg(unix)]
@@ -649,7 +721,7 @@ mod tests {
         let roots = std::slice::from_ref(&link);
         let p = Policy::from_roots(roots, roots).unwrap();
 
-        assert_eq!(p.open_read(&link).unwrap().read().unwrap(), b"granted");
+        assert_eq!(p.open_read(&link).unwrap().read(None).unwrap(), b"granted");
         p.open_write(&link).unwrap().write(b"x").unwrap();
         assert_eq!(std::fs::read(granted).unwrap(), b"x");
     }
@@ -754,6 +826,12 @@ mod tests {
             error.to_string(),
             "invalid env allowlist name `NAME=...`: pass the name only, without `=`"
         );
+    }
+
+    #[test]
+    fn a_source_longer_than_its_stated_length_is_still_bounded() {
+        let grown = std::io::repeat(b'x').take(1000);
+        assert!(read_at_most(grown, 0, Some(10)).is_err());
     }
 
     #[test]
