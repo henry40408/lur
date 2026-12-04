@@ -9,6 +9,7 @@ use mlua::{Error, Function, Lua, MultiValue, Table, Value, Variadic};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
+use crate::async_call;
 use crate::capabilities::storage::{ForeignKeys, Shared};
 use crate::capabilities::validate::opts_of;
 use crate::runtime::RunError;
@@ -138,7 +139,7 @@ async fn run_tx(lua: Lua, shared: &Shared, call: TxCall) -> mlua::Result<()> {
         handle.set("query", query)?;
     }
 
-    match func.call_async::<MultiValue>(handle).await {
+    match async_call::call::<MultiValue>(&lua, &func, handle).await {
         Ok(_) => tx.commit().await,
         Err(e) => {
             tx.rollback().await;
@@ -172,14 +173,12 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let entered2 = entered.clone();
             let func = lua
-                .create_async_function(move |_lua, handle: Table| {
+                .create_async_function(move |lua, handle: Table| {
                     let entered2 = entered2.clone();
                     async move {
                         let exec: Function = handle.get("exec")?;
-                        exec.call_async::<Table>((
-                            "INSERT INTO lur_kv (key, value) VALUES ('k', 'v')".to_string(),
-                        ))
-                        .await?;
+                        let insert = "INSERT INTO lur_kv (key, value) VALUES ('k', 'v')";
+                        async_call::call::<Table>(&lua, &exec, insert).await?;
                         entered2.notify_one();
                         std::future::pending::<mlua::Result<()>>().await
                     }

@@ -1,0 +1,10 @@
+disallowed-methods = [
+    { path = "mlua::Function::call_async", reason = "use crate::async_call::call: mlua's call future aborts the process if dropped at the memory cap" },
+    { path = "mlua::chunk::Chunk::call_async", reason = "load a Function and use crate::async_call::call" },
+    { path = "mlua::chunk::Chunk::eval_async", reason = "load a Function and use crate::async_call::call" },
+    { path = "mlua::chunk::Chunk::exec_async", reason = "load a Function and use crate::async_call::call" },
+    { path = "mlua::Thread::into_async", reason = "use crate::async_call::call" },
+    { path = "mlua::ObjectLike::call_async", reason = "use crate::async_call::call" },
+    { path = "mlua::ObjectLike::call_async_method", reason = "use crate::async_call::call" },
+    { path = "mlua::ObjectLike::call_async_function", reason = "use crate::async_call::call" },
+]

@@ -93,6 +93,65 @@ fn memory_limit_aborts_a_runaway_allocation() {
     assert!(matches!(err, RunError::OutOfMemory), "got {err:?}");
 }
 
+/// Dropping a failed or cancelled call resets its coroutine, which must work at
+/// the memory cap too: a refusal there would abort the process.
+#[test]
+fn failing_a_call_at_the_memory_cap_is_reported_not_aborted() {
+    let helpers = include_str!("fixtures/fail_at_cap.lua");
+    for driver in [
+        "deep(0, exhaust)",
+        "lur.async.all({ function() deep(0, exhaust) end })",
+        // The parked task is cancelled once its sibling fails.
+        "lur.async.all({ function() deep(0, park) end, exhaust_soon })",
+        "lur.async.race({ function() deep(0, park) end, exhaust_soon })",
+        "lur.async.map({ park, exhaust_soon }, function(f) deep(0, f) end)",
+    ] {
+        let rt = Runtime::with_memory_limit(4 * 1024 * 1024).expect("runtime builds");
+        let err = rt
+            .run(&format!("{helpers}{driver}"))
+            .expect_err("the run fails");
+        assert!(matches!(err, RunError::OutOfMemory), "{driver}: {err:?}");
+    }
+}
+
+#[test]
+fn timing_out_a_call_at_the_memory_cap_is_reported_not_aborted() {
+    let helpers = include_str!("fixtures/fail_at_cap.lua");
+    let rt = Runtime::with_memory_limit(4 * 1024 * 1024).expect("runtime builds");
+    let source = format!("{helpers}lur.async.all({{ function() deep(0, park) end, fill_soon }})");
+    let err = rt
+        .run_with_timeout(&source, Duration::from_millis(500))
+        .expect_err("the run times out");
+    assert!(matches!(err, RunError::Timeout), "{err:?}");
+}
+
+/// For Luau's own builtins that allocate on another coroutine: a refusal there
+/// would kill the process.
+fn run_at_the_memory_cap(driver: &str) -> Result<(), RunError> {
+    let helpers = include_str!("fixtures/fail_at_cap.lua");
+    Runtime::with_memory_limit(4 * 1024 * 1024)
+        .expect("runtime builds")
+        .run(&format!("{helpers}{driver}"))
+}
+
+#[test]
+fn closing_a_coroutine_works_at_the_memory_cap() {
+    run_at_the_memory_cap("assert(close_grown() == true)").expect("the coroutine closes");
+}
+
+#[test]
+fn debug_info_on_a_full_coroutine_runs_out_of_memory_at_the_cap() {
+    let err = run_at_the_memory_cap("inspect_full()").expect_err("a reservation is refused");
+    assert!(matches!(err, RunError::OutOfMemory), "{err:?}");
+}
+
+#[test]
+fn a_resume_nested_too_deeply_fails_at_the_memory_cap() {
+    // Not compared with the whole message: Luau would hold it for the constant.
+    run_at_the_memory_cap("assert(string.find(nest_too_deep(), 'overflow', 1, true))")
+        .expect("the resume is refused");
+}
+
 #[test]
 fn exit_code_maps_a_returned_number() {
     let rt = Runtime::new().expect("runtime builds");
