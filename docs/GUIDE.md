@@ -12,6 +12,9 @@ database or piped input. Server-mode examples are loaded as one app and sent req
   exception is `lur.env`, which returns `nil` for denied and unset alike.
 - Every `lur.*` table is read-only: assigning into one raises. Copy into a local
   table to modify.
+- `--memory` also bounds, by the same amount again, what `lur` holds outside the Lua
+  heap: parsed documents, encodings in progress and `lur.async` tasks (see
+  [Memory](../README.md#memory)). Keep only the documents you still need.
 
 ```lua
 assert(not pcall(function() lur.json.encode = nil end))
@@ -904,13 +907,15 @@ assert(ok or err ~= nil)
 | `all(fns)` | fail-fast |
 | `race(fns)` | first to settle |
 | `any(fns)` | first to succeed |
-| `settled(fns)` | never raises; `{ ok, value }` or `{ ok, err }` per task |
+| `settled(fns)` | a failing task does not raise; `{ ok, value }` or `{ ok, err }` per task |
 | `map(list, fn, opts?)` | applies `fn(item, index)` to every array element concurrently; results in input order |
 
 - `map` options: `opts.limit` (integer >= 1) caps that call's in-flight tasks;
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
 - `--max-concurrency` caps in-flight tasks per VM.
+- `settled` holds failed tasks' error messages until every task has ended. If they go over
+  the memory limit, the call raises and the tasks still running are cancelled.
 - Errors from tasks: a `lur.validate` or `lur.serve.abort` table reaches `pcall` around
   `all`/`race`/`map` as the original table, and `settled`'s `err` as that table. `any`
   still reports failures as text (joined). Any other error, including a script's own
@@ -948,7 +953,8 @@ assert(winner == "winner")
 ```
 
 ```lua
--- map: concurrent, ordered; limit bounds in-flight tasks
+-- map: concurrent, ordered; limit bounds in-flight tasks, and with them the
+-- memory a long list takes
 local doubled = lur.async.map({ 1, 2, 3, 4 }, function(n, i)
   lur.async.sleep(5)
   return n * 2

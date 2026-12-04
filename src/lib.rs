@@ -8,6 +8,7 @@ pub mod color;
 pub mod config;
 pub mod diagnostics;
 pub mod docs;
+mod host_memory;
 pub mod policy;
 pub mod runtime;
 pub mod serve;

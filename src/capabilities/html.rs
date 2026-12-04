@@ -15,6 +15,12 @@
 //!   only affects speed. Known cost: holding many live docs on one thread re-parses on access.
 //! - Rejected: `unsafe impl Send` (denied by lint, unsound); eager conversion to Lua tables
 //!   (loses `select` on sub-nodes; fragment re-parse drops `<td>`).
+//! - A document is charged to the VM's host budget (`crate::host_memory`) for its text and
+//!   for one tree. A pooled VM moves between threads, each with a cache of its own, so a
+//!   tree may be left where it cannot be dropped from; when room is short the VM stops
+//!   counting all its trees, which can be parsed again. Up to a cache full on each thread
+//!   can thus go uncounted. Rejected: counting every copy, which fails a handler for no
+//!   more than running on a second thread.
 //! - Invalid UTF-8 input is replaced rather than rejected, since it is usually a raw HTTP
 //!   body.
 //! - `node:text({ trim = true })` is opt-in so existing output is unchanged; it trims Unicode
@@ -22,9 +28,10 @@
 //!   take it.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ego_tree::NodeId;
 use html5ever::serialize::TraversalScope;
@@ -32,42 +39,171 @@ use mlua::{Error, Lua, Table, UserData, UserDataMethods, Value, Variadic};
 use scraper::{ElementRef, Html};
 
 use crate::capabilities::argcheck;
+use crate::host_memory::{Charge, Meter};
 use crate::runtime::RunError;
 use query::Query;
 
 mod interrupt;
 mod query;
 mod sanitize;
+mod sink;
 
 /// Parsed documents kept per thread.
 const CACHE_SLOTS: usize = 8;
 
-static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+/// Tells documents, and the trees parsed from them, apart.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 thread_local! {
-    static CACHE: RefCell<Vec<(u64, Rc<Html>)>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A tree in this thread's cache, most recently used first.
+struct Cached {
+    doc: u64,
+    tree: u64,
+    charges: TreeCharges,
+    html: Rc<Html>,
+}
+
+impl Drop for Cached {
+    fn drop(&mut self) {
+        self.charges.release_tree(self.doc, self.tree);
+    }
+}
+
+fn cached_tree(doc: u64) -> Option<Rc<Html>> {
+    CACHE.with_borrow_mut(|cache| {
+        let pos = cache.iter().position(|cached| cached.doc == doc)?;
+        cache[..=pos].rotate_right(1);
+        Some(Rc::clone(&cache[0].html))
+    })
+}
+
+fn forget(unwanted: impl Fn(&Cached) -> bool) {
+    // Out of reach as the thread ends, and while dropping an entry drops more.
+    let _ = CACHE.try_with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.retain(|cached| !unwanted(cached));
+        }
+    });
+}
+
+/// Make room: stop counting the trees of `lua`'s documents, and drop every tree
+/// this thread keeps. They can all be parsed again.
+pub(crate) fn forget_trees(lua: &Lua) {
+    TreeCharges::of(lua).clear();
+    forget(|_| true);
+}
+
+/// What a VM is charged for the trees of its documents, kept in its app data:
+/// for one tree of each. A VM moves between threads that each keep trees of
+/// their own, and those on another thread cannot be dropped from here.
+#[derive(Clone, Default)]
+struct TreeCharges(Arc<Mutex<HashMap<u64, CountedTree>>>);
+
+struct CountedTree {
+    tree: u64,
+    _charge: Charge,
+}
+
+impl TreeCharges {
+    fn of(lua: &Lua) -> Self {
+        lua.app_data_ref::<Self>()
+            .map_or_default(|charges| Self::clone(&charges))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, CountedTree>> {
+        self.0.lock().expect("tree charges mutex poisoned")
+    }
+
+    fn count(&self, doc: u64, counted: CountedTree) {
+        self.lock().insert(doc, counted);
+    }
+
+    fn release(&self, doc: u64) {
+        self.lock().remove(&doc);
+    }
+
+    /// `tree` is gone; a later tree of the same document stays counted.
+    fn release_tree(&self, doc: u64, tree: u64) {
+        let mut counted = self.lock();
+        if counted.get(&doc).is_some_and(|c| c.tree == tree) {
+            counted.remove(&doc);
+        }
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
 }
 
 /// One parsed input; shared by every [`Node`] derived from it.
 struct Source {
     id: u64,
     text: Box<str>,
+    charges: TreeCharges,
+    _text_charge: Charge,
 }
 
 impl Source {
+    fn new(lua: &Lua, text: String) -> mlua::Result<Arc<Self>> {
+        let mut meter = Meter::new(lua);
+        meter.add(text.len())?;
+        Ok(Arc::new(Self {
+            id: next_id(),
+            text: text.into_boxed_str(),
+            charges: TreeCharges::of(lua),
+            _text_charge: meter.into_charge(),
+        }))
+    }
+
     fn tree(&self, lua: &Lua) -> mlua::Result<Rc<Html>> {
+        if let Some(html) = cached_tree(self.id) {
+            return Ok(html);
+        }
+        // A tree counted until now is on another thread: this one stands in for
+        // it in the budget.
+        self.charges.release(self.id);
+        // Parsed with the cache free: making room for the tree may drop other
+        // documents, and with them their entries.
+        let (html, charge) = interrupt::parse_document(lua, &self.text)?;
+        Ok(self.keep(html, charge))
+    }
+
+    fn keep(&self, html: Html, charge: Charge) -> Rc<Html> {
+        let html = Rc::new(html);
+        let tree = next_id();
+        let counted = CountedTree {
+            tree,
+            _charge: charge,
+        };
+        self.charges.count(self.id, counted);
+        let entry = Cached {
+            doc: self.id,
+            tree,
+            charges: self.charges.clone(),
+            html: Rc::clone(&html),
+        };
         CACHE.with_borrow_mut(|cache| {
-            if let Some(pos) = cache.iter().position(|(id, _)| *id == self.id) {
-                let entry = cache.remove(pos);
-                let html = Rc::clone(&entry.1);
-                cache.insert(0, entry);
-                return Ok(html);
-            }
-            let html = Rc::new(interrupt::parse_document(lua, &self.text)?);
-            cache.insert(0, (self.id, Rc::clone(&html)));
+            cache.insert(0, entry);
             cache.truncate(CACHE_SLOTS);
-            Ok(html)
-        })
+        });
+        html
+    }
+}
+
+impl Drop for Source {
+    /// A collected document's tree must not stay behind. Only this thread's can
+    /// be reached; any other stays, uncounted, until newer ones push it out.
+    fn drop(&mut self) {
+        let id = self.id;
+        self.charges.release(id);
+        forget(|cached| cached.doc == id);
     }
 }
 
@@ -272,15 +408,13 @@ fn css_arg(lua: &Lua, value: Value, fname: &str) -> mlua::Result<String> {
 
 /// The document node `lur.html.parse` returns; also used by `res.html()`.
 pub(crate) fn parse_document(lua: &Lua, text: String) -> mlua::Result<Node> {
-    let source = Arc::new(Source {
-        id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
-        text: text.into_boxed_str(),
-    });
+    let source = Source::new(lua, text)?;
     let root = source.tree(lua)?.tree.root().id();
     Ok(Node { source, id: root })
 }
 
 pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
+    lua.set_app_data(TreeCharges::default());
     let html = lua.create_table()?;
 
     // Input is often a raw HTTP body, so invalid UTF-8 is replaced, not rejected.
@@ -302,4 +436,79 @@ pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
 
     lur.set("html", html)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::host_memory;
+
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    fn vm() -> Lua {
+        let lua = Lua::new();
+        host_memory::install(&lua, LIMIT);
+        lua.set_app_data(TreeCharges::default());
+        lua
+    }
+
+    fn document(lua: &Lua) -> Node {
+        parse_document(lua, "<p>x</p>".repeat(2000)).unwrap()
+    }
+
+    /// Query `doc` on another thread, which then drops it, and run `then` while
+    /// that thread, as a server's workers do, stays and keeps its trees.
+    fn after_a_query_elsewhere(lua: &Lua, doc: Node, then: impl FnOnce()) {
+        std::thread::scope(|scope| {
+            let (queried, wait_for_query) = mpsc::channel();
+            let (leave, stay) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                doc.select(lua, "p", true).unwrap();
+                drop(doc);
+                queried.send(()).unwrap();
+                let _left = stay.recv();
+            });
+            wait_for_query.recv().expect("the query returns");
+            then();
+            drop(leave);
+        });
+    }
+
+    #[test]
+    fn a_document_read_on_many_threads_is_charged_for_one_tree() {
+        let lua = vm();
+        let doc = document(&lua);
+        let one_tree = host_memory::used(&lua);
+        after_a_query_elsewhere(&lua, doc.clone(), || {
+            assert_eq!(host_memory::used(&lua), one_tree);
+            after_a_query_elsewhere(&lua, doc.clone(), || {
+                assert_eq!(host_memory::used(&lua), one_tree);
+            });
+        });
+    }
+
+    #[test]
+    fn a_tree_kept_by_another_thread_stops_counting_when_room_is_short() {
+        let lua = vm();
+        let doc = document(&lua);
+        let text = doc.source.text.len();
+        after_a_query_elsewhere(&lua, doc.clone(), || {
+            // All but the text.
+            let mut meter = Meter::new(&lua);
+            meter.add(LIMIT - text).unwrap();
+            assert_eq!(host_memory::used(&lua), LIMIT);
+        });
+    }
+
+    #[test]
+    fn a_collected_document_counts_nothing() {
+        let lua = vm();
+        let doc = document(&lua);
+        after_a_query_elsewhere(&lua, doc.clone(), || {
+            drop(doc);
+            assert_eq!(host_memory::used(&lua), 0);
+        });
+    }
 }

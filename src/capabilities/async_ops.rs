@@ -26,6 +26,7 @@ use mlua::{Function, Lua, Table, Value};
 use tokio::sync::Semaphore;
 
 use super::{argcheck, raise};
+use crate::host_memory::{Charge, Meter};
 use crate::runtime::RunError;
 
 /// A task's failure: the error table it raised (recovered), or any other error.
@@ -67,6 +68,30 @@ fn array_items(t: &Table) -> mlua::Result<Option<Vec<Value>>> {
         .map(|i| t.raw_get(i))
         .collect::<mlua::Result<Vec<Value>>>()
         .map(Some)
+}
+
+/// A list this short goes uncounted: it takes little beside the Luau coroutines
+/// that wait for it and run it, and counting it would slow every small call.
+const UNCOUNTED_ITEMS: usize = 16;
+/// Host memory a listed item takes: its slot in the list and for its result.
+const ITEM_BYTES: usize = 96;
+/// And an item whose future exists, running or waiting for a permit.
+const FUTURE_BYTES: usize = 512;
+
+/// Charge for running `items` tasks, at most `window` at once, to be held
+/// until the combinator returns.
+fn charge_tasks(lua: &Lua, items: usize, window: usize) -> mlua::Result<Option<Charge>> {
+    if items <= UNCOUNTED_ITEMS {
+        return Ok(None);
+    }
+    let mut meter = Meter::new(lua);
+    let futures = items.min(window.max(1));
+    meter.add(
+        items
+            .saturating_mul(ITEM_BYTES)
+            .saturating_add(futures.saturating_mul(FUTURE_BYTES)),
+    )?;
+    Ok(Some(meter.into_charge()))
 }
 
 /// Poll `items` with at most `window` futures alive, creating the next only
@@ -192,6 +217,7 @@ fn all_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua::
         let sentinel = sentinel.clone();
         async move {
             let funcs = task_list(&tasks)?;
+            let _held = charge_tasks(&lua, funcs.len(), cap)?;
             let mut slots = vec![Value::Nil; funcs.len()];
             let failed = drive(
                 funcs,
@@ -218,7 +244,8 @@ fn all_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua::
     })
 }
 
-/// settled: never raises; { ok = true, value } / { ok = false, err } per task.
+/// settled: { ok = true, value } / { ok = false, err } per task; a failing
+/// task does not raise.
 fn settled_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
     let limits = limits.clone();
     lua.create_async_function(move |lua, tasks: Table| {
@@ -226,18 +253,31 @@ fn settled_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
         let cap = limits.cap;
         async move {
             let funcs = task_list(&tasks)?;
+            let _held = charge_tasks(&lua, funcs.len(), cap)?;
             let mut slots: Vec<Option<Result<Value, Failure>>> =
                 std::iter::repeat_with(|| None).take(funcs.len()).collect();
-            drive(
+            // Not written to the result table yet: filling the Luau heap while
+            // tasks still run would fail them for what `settled` holds.
+            let mut kept = Meter::new(&lua);
+            let refused = drive(
                 funcs,
                 cap,
                 |_, f| run_task(f, sem.clone()),
                 |i, result| {
-                    slots[i] = Some(result.map_err(|e| fail(&lua, e)));
-                    ControlFlow::<()>::Continue(())
+                    let result = result.map_err(|e| fail(&lua, e));
+                    match count_message(&mut kept, &result) {
+                        Ok(()) => {
+                            slots[i] = Some(result);
+                            ControlFlow::Continue(())
+                        }
+                        Err(refused) => ControlFlow::Break(refused),
+                    }
                 },
             )
             .await;
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             let arr = lua.create_table()?;
             for (i, slot) in slots.into_iter().enumerate() {
                 let entry = settled_entry(&lua, slot.expect("every task settles"))?;
@@ -246,6 +286,15 @@ fn settled_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
             Ok(arr)
         }
     })
+}
+
+/// Count the message of a failure held outside the Luau heap; it can be as long
+/// as the script likes.
+fn count_message(kept: &mut Meter<'_>, settled: &Result<Value, Failure>) -> mlua::Result<()> {
+    match settled {
+        Err(Failure::Other(e)) => kept.add(e.to_string().len()),
+        Ok(_) | Err(Failure::Table(_)) => Ok(()),
+    }
 }
 
 fn settled_entry(lua: &Lua, settled: Result<Value, Failure>) -> mlua::Result<Table> {
@@ -280,6 +329,7 @@ fn race_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua:
             if funcs.is_empty() {
                 return Err(mlua::Error::RuntimeError("lur.async.race: no tasks".into()));
             }
+            let _held = charge_tasks(&lua, funcs.len(), cap)?;
             let first = drive(
                 funcs,
                 cap,
@@ -306,24 +356,34 @@ fn any_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
             if funcs.is_empty() {
                 return Err(mlua::Error::RuntimeError("lur.async.any: no tasks".into()));
             }
+            let _held = charge_tasks(&lua, funcs.len(), cap)?;
             let mut errors: Vec<String> = Vec::new();
-            let won = drive(
+            // A message can be as long as the script likes.
+            let mut kept = Meter::new(&lua);
+            let ended_early = drive(
                 funcs,
                 cap,
                 |_, f| run_task(f, sem.clone()),
                 |_, result| match result {
-                    Ok(value) => ControlFlow::Break(value),
+                    Ok(value) => ControlFlow::Break(Ok(value)),
                     Err(e) => {
                         // Aggregated as text; still empty the slot.
                         raise::recover(&lua, &e);
-                        errors.push(e.to_string());
-                        ControlFlow::Continue(())
+                        let message = e.to_string();
+                        // Listed here, and copied into the aggregate.
+                        match kept.add(2 * message.len()) {
+                            Ok(()) => {
+                                errors.push(message);
+                                ControlFlow::Continue(())
+                            }
+                            Err(refused) => ControlFlow::Break(Err(refused)),
+                        }
                     }
                 },
             )
             .await;
-            match won {
-                Some(value) => Ok(value),
+            match ended_early {
+                Some(result) => result,
                 None => Err(mlua::Error::RuntimeError(format!(
                     "lur.async.any: all {} tasks failed: {}",
                     errors.len(),
@@ -448,6 +508,7 @@ async fn run_map(
     let window = limit
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
         .min(limits.cap);
+    let _held = charge_tasks(lua, items.len(), window)?;
     let mut slots: Vec<Option<Value>> = vec![None; items.len()];
     let failed = drive(
         items,

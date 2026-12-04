@@ -39,6 +39,7 @@ One binary, two modes, one shared core:
 | --- | --- |
 | `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. Writes with `report!`, never `eprintln!`/`print!`, which panic on a closed pipe. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
+| `src/host_memory.rs` | Per-VM budget for memory native code holds outside the Luau heap: `Meter`, `Charge`. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
 | `src/color.rs` | `NO_COLOR`/TTY gate (`color_from_env`, `stderr_color`, `stdout_color`). |
 | `src/diagnostics.rs` | `render`: rustc-style error snippet + filtered traceback, `lur: <msg>` fallback. |
@@ -48,7 +49,7 @@ One binary, two modes, one shared core:
 | `src/units.rs` | `parse_size` (binary, ×1024) and `parse_duration` for clap. |
 | `src/capabilities/` | One submodule per `lur.*` table; `mod.rs::install` orchestrates. |
 | `src/capabilities/storage/` | Backend seam: `Backend`/`Transaction` enums (`Sqlite`/`Postgres`), lazy `Shared` handle, `ExecResult`; `sqlite.rs` and `postgres.rs` own all backend-specific SQL, binding, row mapping, transactions, and kv. |
-| `src/capabilities/html/{interrupt,query}.rs` | HTML parsing, serializing and CSS queries that stop at the deadline. |
+| `src/capabilities/html/{interrupt,sink,query}.rs` | HTML parsing, serializing and CSS queries that stop at the deadline; parsing and serializing also stop at the host memory budget. |
 | `src/capabilities/http/redirect.rs` | Follows `lur.http` redirects: policy check per hop, method rewrite, headers bound to an origin. |
 | `src/capabilities/db.rs` | `lur.db` (`exec`/`query`/`tx`) over `storage::Backend`; hands `storage::Shared` to `kv`. |
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |
@@ -78,7 +79,11 @@ Both modes build VMs via [`runtime::build_lua`](src/runtime.rs). Order is load-b
    `os.execute`, `io`, `loadfile`/`dofile`, `package`.
 4. **Deadline interrupt.** Reads a shared `Deadline = Arc<Mutex<Option<Instant>>>`; past the
    deadline it raises on *every* interrupt, so a `pcall` loop can't swallow it.
-5. **Memory cap last**, so construction allocations don't count against it.
+5. **Memory cap last**, so construction allocations don't count against it. Luau's cap sees
+   only its own heap; native allocations made for a VM are charged to a second budget of
+   the same size ([`host_memory`](src/host_memory.rs)), held in the VM's app data. Code
+   that keeps or copies script-sized data in Rust holds a `Charge` for as long as it does,
+   and charges as it allocates, holding no lock a finalizer could want.
 
 ### Sandbox rationale
 
@@ -155,9 +160,10 @@ happening:
   documents and says nothing about shared tables, and running the call on another thread
   to abandon it, since nothing could stop that thread.
 - **Why `scraper`'s walks are written out.** Its parser, serializer and selector iterators
-  take no hook, so `lur.html` feeds the parser through a reader and the serializer into a
-  writer that check the time, and walks the tree itself for queries, matching with
-  `selectors`. Unit tests compare each against `scraper`'s own result.
+  take no hook, so `lur.html` feeds the parser a piece at a time into a sink of its own and
+  the serializer into a writer, both of which check the time and count what is built, and
+  walks the tree itself for queries, matching with `selectors`. Unit tests compare each
+  against `scraper`'s own result.
 - **Rejected:** a GC after every run (hot-path cost); a GC loop alone (one collection only
   frees one level of nested `lur.async` tasks).
 

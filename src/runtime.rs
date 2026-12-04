@@ -248,6 +248,7 @@ pub(crate) fn build_lua(
         lua.globals().set(name, mlua::Value::Nil)?;
     }
 
+    crate::host_memory::install(&lua, config.memory_limit);
     crate::capabilities::install(&lua, config, serve)?;
 
     lua.sandbox(true)?;

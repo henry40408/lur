@@ -519,3 +519,23 @@ fn valid_timeout_in_validator_is_not_a_4xx() {
     .expect("app loads");
     assert_eq!(get(&s, "/slow", "n=1").status, 503);
 }
+
+#[test]
+fn running_out_of_memory_in_abort_data_is_not_called_unencodable() {
+    let s = Server::load(
+        "lur.serve.http('GET', '/a', function()\n\
+         \tlocal data = table.create(40, string.rep('x', 1048576))\n\
+         \tlocal ok, e = pcall(lur.serve.abort, 400, 'no', data)\n\
+         \treturn { body = tostring(ok) .. ' ' .. tostring(e) }\n\
+         end)",
+        RuntimeConfig {
+            pool_size: 1,
+            memory_limit: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .expect("app loads");
+    let text = body(&get(&s, "/a", ""));
+    assert!(text.contains("outside the Lua heap"), "{text}");
+    assert!(!text.contains("JSON-encodable"), "{text}");
+}

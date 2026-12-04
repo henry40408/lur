@@ -131,7 +131,7 @@ Scripts are Luau source text; precompiled bytecode is refused.
 | `--allow-env` | NAME | | Allow reading an environment variable (repeatable). |
 | `--allow-net` | HOST | | Allow a host or `host:port` (repeatable); see [Network rules](#network-rules). |
 | `--allow-private` | — | off | Permit loopback/private/link-local/CGNAT/multicast and cloud-metadata addresses, incl. IPv6 forms embedding them (SSRF guard off). |
-| `--memory` | SIZE | `256m` | Per-VM memory cap; `0` = unlimited. |
+| `--memory` | SIZE | `256m` | Per-VM memory cap, on the Lua heap and again on [what is held outside it](#memory); `0` = unlimited. |
 | `--max-http-body` | SIZE | `16m` | Cap on a buffered `lur.http` response body. |
 | `--http-cache-max-entries` | N | `1024` | Cap on cached `lur.http` responses; least recently used are evicted; `0` = unlimited. |
 | `--http-cache-max-bytes` | SIZE | `64m` | Cap on the total size of cached `lur.http` responses; `0` = unlimited. |
@@ -142,6 +142,25 @@ Scripts are Luau source text; precompiled bytecode is refused.
 | `--db` | PATH or URL | | SQLite file or `postgres://`/`postgresql://` URL backing `lur.db` / `lur.kv`. |
 | `--config` | FILE | | Load a specific config file. Conflicts with `--no-config`. |
 | `--no-config` | — | | Ignore all config — pure strict, zero grants. |
+
+### Memory
+
+`--memory` caps each VM's Lua heap. A second budget of the same size covers what `lur`
+holds for that VM outside the heap, so a VM may take about twice `--memory`:
+
+- documents parsed by `lur.html` (their text, and a cached tree for each) and `lur.xml`,
+  for as long as the script can reach them;
+- the markup `html()` and `inner_html()` write out, while they write;
+- the copies made while `lur.json.encode` (also behind JSON request and response bodies)
+  and `lur.feed` run;
+- the tasks of a running `lur.async` combinator given more than 16 of them, roughly 600
+  bytes each; `map`'s `limit` or `--max-concurrency` brings that down to about 100 bytes
+  for each task still waiting its turn;
+- the error messages `lur.async.any` and `settled` hold for failed tasks.
+
+These sizes are estimates, usually several times the size of the input for markup made of
+many small elements. A call that would go over the budget first collects garbage, and then
+fails like any other allocation over the cap.
 
 ### One-shot only
 
@@ -800,13 +819,15 @@ Expiry: pass `{ ttl_ms = n }` (positive milliseconds) as the last argument of
 | `all(fns)` | fail-fast |
 | `race(fns)` | first to settle |
 | `any(fns)` | first to succeed |
-| `settled(fns)` | never raises → `{ ok, value \| err }` |
+| `settled(fns)` | a failing task does not raise → `{ ok, value \| err }` |
 | `map(list, fn, opts?)` | applies `fn(item, index)` to every array element concurrently; results in input order |
 
 - `map` options: `opts.limit` (integer ≥ 1) caps that call's in-flight tasks;
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
 - `--max-concurrency` caps in-flight tasks per VM.
+- `settled` holds failed tasks' error messages until every task has ended. If they go over
+  the memory limit, the call raises and the tasks still running are cancelled.
 - Errors from tasks: a `lur.validate` or `lur.serve.abort` table reaches `pcall` around
   `all`/`race`/`map` as the original table, and `settled`'s `err` as that table. `any`
   still reports failures as text (joined). Any other error, including a script's own

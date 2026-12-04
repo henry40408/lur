@@ -30,12 +30,23 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::capabilities::argcheck;
+use crate::host_memory::{Charge, Meter};
 use crate::runtime::{RunError, check_deadline};
 
 /// Index 0 is the document itself; it has no name and holds the root element.
 struct Doc {
     nodes: Vec<Elem>,
+    /// Estimate of the host memory `nodes` takes.
+    bytes: usize,
+    /// Counts `bytes` against the VM for as long as the tree is kept.
+    _charge: Option<Charge>,
 }
+
+/// Estimates of what a tree takes beyond the text it holds, from the peak
+/// memory of documents made of many small nodes.
+const ELEM_BYTES: usize = 128;
+const ATTR_BYTES: usize = 80;
+const TEXT_BYTES: usize = 72;
 
 struct Elem {
     name: String,
@@ -54,10 +65,12 @@ impl Doc {
         if text.is_empty() {
             return;
         }
+        self.bytes += text.len();
         let kids = &mut self.nodes[at as usize].kids;
         if let Some(Kid::Text(last)) = kids.last_mut() {
             last.push_str(text);
         } else {
+            self.bytes += TEXT_BYTES;
             kids.push(Kid::Text(text.to_owned()));
         }
     }
@@ -66,11 +79,15 @@ impl Doc {
         let mut attrs = Vec::new();
         for attr in start.attributes() {
             let attr = attr.map_err(|e| e.to_string())?;
-            attrs.push((attr.key.as_ref().to_owned(), unescape(&attr.value)));
+            let (key, value) = (attr.key.as_ref().to_owned(), unescape(&attr.value));
+            self.bytes += ATTR_BYTES + key.len() + value.len();
+            attrs.push((key, value));
         }
         let id = u32::try_from(self.nodes.len()).map_err(|e| format!("document too large: {e}"))?;
+        let name = start.name().as_ref().to_owned();
+        self.bytes += ELEM_BYTES + name.len();
         self.nodes.push(Elem {
-            name: start.name().as_ref().to_owned(),
+            name,
             attrs,
             parent: Some(parent),
             kids: Vec::new(),
@@ -79,7 +96,8 @@ impl Doc {
         Ok(id)
     }
 
-    fn parse(text: &str) -> Result<Self, String> {
+    fn parse(lua: &Lua, text: &str) -> mlua::Result<Self> {
+        let mut meter = Meter::new(lua);
         let mut doc = Doc {
             nodes: vec![Elem {
                 name: String::new(),
@@ -87,26 +105,31 @@ impl Doc {
                 parent: None,
                 kids: Vec::new(),
             }],
+            bytes: 0,
+            _charge: None,
         };
         let mut reader = Reader::from_str(text);
         let mut stack: Vec<u32> = vec![0];
         loop {
             let at = *stack.last().expect("the document root is never popped");
-            let event = reader
-                .read_event()
-                .map_err(|e| format!("{e} at {}", line_col(text, reader.buffer_position())))?;
+            let event = reader.read_event().map_err(|e| {
+                invalid(format!(
+                    "{e} at {}",
+                    line_col(text, reader.buffer_position())
+                ))
+            })?;
             // `Empty` (`<a/>`) has no matching `End`, so it must not be pushed.
             let is_start = matches!(event, Event::Start(_));
             match event {
                 Event::Eof => break,
                 Event::Start(e) | Event::Empty(e) => {
                     if at == 0 && !doc.nodes[0].kids.is_empty() {
-                        return Err(format!(
+                        return Err(invalid(format!(
                             "more than one root element at {}",
                             line_col(text, reader.buffer_position())
-                        ));
+                        )));
                     }
-                    let id = doc.open(at, &e)?;
+                    let id = doc.open(at, &e).map_err(invalid)?;
                     if is_start {
                         stack.push(id);
                     }
@@ -122,16 +145,24 @@ impl Doc {
                 Event::GeneralRef(r) if at != 0 => doc.push_text(at, &resolve_ref(&r)),
                 _ => {}
             }
+            meter.grow_to(doc.bytes)?;
         }
         if stack.len() > 1 {
             let open = &doc.nodes[*stack.last().expect("non-empty") as usize].name;
-            return Err(format!("unclosed element <{open}>"));
+            return Err(invalid(format!("unclosed element <{open}>")));
         }
         if doc.nodes[0].kids.is_empty() {
-            return Err("no root element".to_owned());
+            return Err(invalid("no root element"));
         }
-        Ok(doc)
+        Ok(Doc {
+            _charge: Some(meter.into_charge()),
+            ..doc
+        })
     }
+}
+
+fn invalid(reason: impl std::fmt::Display) -> Error {
+    Error::runtime(format!("lur.xml.parse: {reason}"))
 }
 
 fn resolve_ref(r: &quick_xml::events::BytesRef<'_>) -> String {
@@ -480,9 +511,8 @@ pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
                 expected: "string",
             },
         )?;
-        let text = decode_input(&data.as_bytes())
-            .map_err(|e| Error::runtime(format!("lur.xml.parse: {e}")))?;
-        let doc = Doc::parse(&text).map_err(|e| Error::runtime(format!("lur.xml.parse: {e}")))?;
+        let text = decode_input(&data.as_bytes()).map_err(invalid)?;
+        let doc = Doc::parse(lua, &text)?;
         Ok(Node {
             doc: Arc::new(doc),
             idx: 0,

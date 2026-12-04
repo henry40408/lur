@@ -1,29 +1,64 @@
 //! HTML parsing and serializing that watch the deadline. Both can take
 //! quadratic time on hostile input, in one native call each: parsing deeply
 //! nested markup, and writing out text with many characters to escape. The
-//! parser pulls its input through a reader and the serializer pushes its
-//! output through a writer, so the check goes there, between one piece and
-//! the next.
+//! parser is fed a piece at a time and the serializer pushes its output through
+//! a writer, so the check goes there, between one piece and the next, and what
+//! is built is counted against the VM's host budget.
 
 use std::io::{self, BufWriter, Read, Write};
 
 use html5ever::driver::ParseOpts;
 use html5ever::serialize::{Serialize, SerializeOpts, TraversalScope};
-use html5ever::tendril::TendrilSink;
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use mlua::Lua;
-use scraper::{Html, HtmlTreeSink};
+use scraper::Html;
 
-use crate::runtime::{check_deadline, deadline_error};
+use super::sink::{self, CountedSink};
+use crate::host_memory::{Charge, Meter};
+use crate::runtime::check_deadline;
 
-/// [`Html::parse_document`], a few KiB at a time.
-pub(super) fn parse_document(lua: &Lua, text: &str) -> mlua::Result<Html> {
-    html5ever::driver::parse_document(
-        HtmlTreeSink::new(Html::new_document()),
-        ParseOpts::default(),
-    )
-    .from_utf8()
-    .read_from(&mut DeadlineReader::new(lua, text))
-    .map_err(|_expired| deadline_error())
+const INPUT_PER_CHECK: usize = 4096;
+
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// [`Html::parse_document`], a few KiB at a time, unless the deadline passes or
+/// the tree outgrows the VM's host budget. The charge for the tree is the
+/// caller's to keep with it.
+pub(super) fn parse_document(lua: &Lua, text: &str) -> mlua::Result<(Html, Charge)> {
+    sink::unless_stopped(|| parse_pieces(lua, text))
+}
+
+fn parse_pieces(lua: &Lua, text: &str) -> mlua::Result<(Html, Charge)> {
+    // The tokenizer would drop a U+FEFF at the start of any piece, so the byte
+    // order mark is taken off here instead.
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let opts = ParseOpts {
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..TokenizerOpts::default()
+        },
+        ..ParseOpts::default()
+    };
+    let mut parser = html5ever::driver::parse_document(CountedSink::new(lua), opts);
+    for piece in pieces(text) {
+        check_deadline(lua)?;
+        parser.tokenizer.sink.sink.count_input(piece.len());
+        parser.process(StrTendril::from_slice(piece));
+    }
+    parser.finish()
+}
+
+/// `text` in pieces of about [`INPUT_PER_CHECK`] bytes, cut between characters.
+fn pieces(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let (piece, rest) = text.split_at(text.floor_char_boundary(INPUT_PER_CHECK));
+        text = rest;
+        Some(piece)
+    })
 }
 
 /// `node` as markup, as `scraper`'s own `html()` and `inner_html()` write it.
@@ -46,7 +81,8 @@ pub(super) type Output<'a> = BufWriter<DeadlineWriter<'a>>;
 
 const OUTPUT_PER_CHECK: usize = 4096;
 
-/// The text `write` produces, unless the deadline passes first.
+/// The text `write` produces, unless the deadline passes first or the text
+/// outgrows the VM's host budget.
 pub(super) fn collect(
     lua: &Lua,
     write: impl FnOnce(&mut Output<'_>) -> io::Result<()>,
@@ -54,10 +90,16 @@ pub(super) fn collect(
     let sink = DeadlineWriter {
         lua,
         written: Vec::new(),
+        meter: Meter::new(lua),
+        stopped: None,
     };
     let mut out = BufWriter::with_capacity(OUTPUT_PER_CHECK, sink);
-    write(&mut out).map_err(|_expired| deadline_error())?;
-    let sink = out.into_inner().map_err(|_expired| deadline_error())?;
+    let wrote = write(&mut out).and_then(|()| out.flush());
+    let (sink, _unwritten) = out.into_parts();
+    if let Some(why) = sink.stopped {
+        return Err(why);
+    }
+    wrote.map_err(|e| mlua::Error::runtime(format!("lur.html: {e}")))?;
     String::from_utf8(sink.written).map_err(|e| mlua::Error::runtime(format!("lur.html: {e}")))
 }
 
@@ -106,11 +148,24 @@ fn read_end(text: &str, from: usize, room: usize) -> usize {
 pub(super) struct DeadlineWriter<'a> {
     lua: &'a Lua,
     written: Vec<u8>,
+    /// Counts `written`: a tree may share one long value among many elements.
+    meter: Meter<'a>,
+    stopped: Option<mlua::Error>,
+}
+
+impl DeadlineWriter<'_> {
+    fn admit(&mut self, more: usize) -> mlua::Result<()> {
+        check_deadline(self.lua)?;
+        self.meter.grow_to(self.written.len() + more)
+    }
 }
 
 impl Write for DeadlineWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        check_deadline(self.lua).map_err(|_passed| expired())?;
+        if let Err(why) = self.admit(buf.len()) {
+            self.stopped = Some(why);
+            return Err(io::Error::other("writing stopped"));
+        }
         self.written.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -153,7 +208,7 @@ mod tests {
     fn a_u_feff_inside_the_text_survives_reading_in_pieces() {
         let lua = Lua::new();
         for page in marked() {
-            let ours = parse_document(&lua, &page).unwrap();
+            let (ours, _charge) = parse_document(&lua, &page).unwrap();
             assert_eq!(ours.tree, Html::parse_document(&page).tree);
             let sanitizer = ammonia::Builder::default();
             let reader = DeadlineReader::new(&lua, &page);
@@ -176,7 +231,7 @@ mod tests {
         let long = format!("\u{feff}<p>{}</p>", "é&<".repeat(5000));
         for page in pages().chain([long]) {
             let theirs = Html::parse_document(&page);
-            let ours = parse_document(&lua, &page).unwrap();
+            let (ours, _charge) = parse_document(&lua, &page).unwrap();
             assert_eq!(ours.tree, theirs.tree);
             let written = serialize(&lua, &ours, TraversalScope::IncludeNode).unwrap();
             assert_eq!(written, theirs.html());
