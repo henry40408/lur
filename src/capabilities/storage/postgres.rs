@@ -38,6 +38,7 @@ use sqlx::postgres::{PgArguments, PgConnectOptions, PgPool, PgRow};
 use sqlx::{Column, Postgres, Row, TypeInfo, ValueRef};
 
 use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
+use crate::async_call;
 use crate::capabilities::null;
 
 const SERIALIZATION_FAILURE: &str = "40001";
@@ -530,7 +531,7 @@ impl PgBackend {
         // Cancellation or an error anywhere in here drops `tx`, which rolls back.
         async {
             let (cur, cur_expiry) = read_live_value(&mut tx, lua, &key).await?;
-            let new = func.call_async::<Value>(cur).await?;
+            let new = async_call::call::<Value>(lua, &func, cur).await?;
             let expires_at = expiry_at(now_ms(), ttl_ms).or(cur_expiry);
             write_updated(&mut tx, &key, &new, expires_at).await?;
             tx.commit()

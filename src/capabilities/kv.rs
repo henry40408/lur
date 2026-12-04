@@ -43,6 +43,7 @@ use std::future::Future;
 
 use mlua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, MaybeSend, Table, Value};
 
+use crate::async_call;
 use crate::capabilities::argcheck;
 use crate::capabilities::storage::{Shared, Ttl};
 use crate::runtime::RunError;
@@ -285,12 +286,12 @@ fn update_fn(lua: &Lua, env: &KvEnv) -> mlua::Result<Function> {
             // Guard only the transform, not the tx's own I/O, so sibling
             // lur.async kv calls aren't rejected as re-entry.
             let in_update = env.in_update.clone();
-            let wrapped = lua.create_async_function(move |_, cur: Value| {
+            let wrapped = lua.create_async_function(move |lua, cur: Value| {
                 let func = func.clone();
                 let in_update = in_update.clone();
                 async move {
                     let _guard = KvUpdateGuard::enter(in_update);
-                    func.call_async::<Value>(cur).await
+                    async_call::call::<Value>(&lua, &func, cur).await
                 }
             })?;
             backend.kv_update(&lua, key, wrapped, ttl_ms).await
@@ -352,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // No memory cap here.
     fn parked_transform_does_not_block_another_vm_on_the_same_thread() {
         // Server VMs share tokio worker threads; one VM's transform parked on
         // an await must not make another VM's kv calls look like re-entry.

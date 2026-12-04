@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use mlua::{Lua, Table, Value};
 use tokio::sync::watch;
 
+use crate::async_call;
 use crate::capabilities::argcheck;
 use crate::runtime::RunError;
 
@@ -1154,7 +1155,7 @@ async fn load(
     job: &LoadJob<'_>,
     guard: Option<LeadGuard>,
 ) -> mlua::Result<(Value, &'static str)> {
-    match call_loader(job, guard.as_ref()).await {
+    match call_loader(lua, job, guard.as_ref()).await {
         Ok(v) => {
             job.store.misses.fetch_add(1, Ordering::Relaxed);
             publish_loaded(job, guard, &v)?;
@@ -1166,12 +1167,16 @@ async fn load(
 
 /// Call the loader, linked to the leader so a nested `fetch` of the same key
 /// can detect a deadlock.
-async fn call_loader(job: &LoadJob<'_>, guard: Option<&LeadGuard>) -> mlua::Result<Value> {
+async fn call_loader(
+    lua: &Lua,
+    job: &LoadJob<'_>,
+    guard: Option<&LeadGuard>,
+) -> mlua::Result<Value> {
     let LoadJob {
         store, key, func, ..
     } = *job;
     let Some(g) = guard else {
-        return func.call_async::<Value>(()).await;
+        return async_call::call::<Value>(lua, func, ()).await;
     };
     let link = Link {
         store: Arc::as_ptr(store).addr(),
@@ -1180,7 +1185,10 @@ async fn call_loader(job: &LoadJob<'_>, guard: Option<&LeadGuard>) -> mlua::Resu
         parent: current_link(),
     };
     LEADING
-        .scope(Some(Arc::new(link)), func.call_async::<Value>(()))
+        .scope(
+            Some(Arc::new(link)),
+            async_call::call::<Value>(lua, func, ()),
+        )
         .await
 }
 
@@ -1557,6 +1565,7 @@ mod tests {
     /// this leaks the guard into garbage directly. A caller on the same VM
     /// must not wait on it forever.
     #[test]
+    #[allow(clippy::disallowed_methods)] // The memory cap is never reached.
     fn a_waiter_on_a_dead_leader_of_its_own_vm_collects_it() {
         let store = Arc::new(StateStore::default());
         let config = crate::runtime::RuntimeConfig {
