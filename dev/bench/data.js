@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796383184032,
+  "lastUpdate": 1796383601692,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11993,6 +11993,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 327168,
             "range": "± 6362",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8e877d6deff12d687c53cd668ef305f77bd4238f",
+          "message": "fix(fs)!: refuse special files and oversized reads in lur.fs (#279)\n\nlur.fs.read and lur.fs.write block in a syscall, which neither the deadline\ninterrupt nor the async timeout can interrupt. Opening a FIFO waited for its\nother end, reading a device such as /dev/zero never ended, and a huge file was\nread into memory however large it was.\n\nFiles are now opened without waiting and checked on the open handle: read takes\na regular file of at most --memory bytes, write a regular file or a character\ndevice.\n\nBREAKING CHANGE: lur.fs no longer reads or writes a FIFO or other pipe,\nincluding a piped /dev/stdout on macOS, and no longer reads a device.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-12-04T19:21:53+08:00",
+          "tree_id": "c4f93602cc030689471ac1878e85368fbdc9bf64",
+          "url": "https://github.com/henry40408/lur/commit/8e877d6deff12d687c53cd668ef305f77bd4238f"
+        },
+        "date": 1796383601186,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 386437,
+            "range": "± 17623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5597,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 184416,
+            "range": "± 3310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20091747,
+            "range": "± 343707",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3509487,
+            "range": "± 46022",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1867755,
+            "range": "± 24543",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2007046,
+            "range": "± 19219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2175446,
+            "range": "± 31671",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1298179,
+            "range": "± 38131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1536304,
+            "range": "± 27609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11903,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12525,
+            "range": "± 86",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16880,
+            "range": "± 152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 298813,
+            "range": "± 5582",
             "unit": "ns/iter"
           }
         ]
