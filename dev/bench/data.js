@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796384009769,
+  "lastUpdate": 1796384462079,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12209,6 +12209,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 241150,
             "range": "± 2063",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7c19654a6808b2d3170b817c9a35015f5e8db984",
+          "message": "fix(html)!: refuse :has on documents nested too deeply to match (#285)\n\nMatching `:has` recurses once per level of the tree, so deeply nested\nmarkup overflowed the thread's stack and aborted the whole process.\n\nBREAKING CHANGE: a selector using `:has` now raises on a document whose\nelements nest more than 1024 deep.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-12-04T19:36:09+08:00",
+          "tree_id": "9b0e86960f647c6453a3f06779a62563bf5f90ce",
+          "url": "https://github.com/henry40408/lur/commit/7c19654a6808b2d3170b817c9a35015f5e8db984"
+        },
+        "date": 1796384461441,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 280683,
+            "range": "± 4054",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4034,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 149634,
+            "range": "± 1509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15616848,
+            "range": "± 282419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2543974,
+            "range": "± 16875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1446019,
+            "range": "± 38834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1611117,
+            "range": "± 48669",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2166225,
+            "range": "± 38374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1155922,
+            "range": "± 17057",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1246990,
+            "range": "± 12024",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8895,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9352,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12571,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 245025,
+            "range": "± 1531",
             "unit": "ns/iter"
           }
         ]
