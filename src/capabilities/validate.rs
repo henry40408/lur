@@ -22,7 +22,7 @@ use mlua::{Error, Function, Lua, Table, UserData, Value};
 
 use super::null;
 use super::raise;
-use crate::runtime::RunError;
+use crate::runtime::{DeadlinePoll, RunError};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ISSUES: usize = 100;
@@ -124,6 +124,9 @@ struct Issue {
 struct Ctx<'a> {
     find: &'a Function,
     lua: &'a Lua,
+    /// Schemas and values that share parts describe far more checks than
+    /// their size, all of them native.
+    deadline: DeadlinePoll<'a>,
     issues: Vec<Issue>,
     truncated: bool,
 }
@@ -287,6 +290,7 @@ struct At {
 fn check<'a>(cx: &'a mut Ctx<'_>, node: &'a Node, value: Value, at: At) -> Checked<'a> {
     Box::pin(async move {
         let At { path, depth } = at;
+        cx.deadline.step()?;
         if depth > MAX_DEPTH {
             cx.fail(&path, "is nested too deeply");
             return Ok(None);
@@ -527,6 +531,7 @@ fn check_str(
     } = *rule;
     let mut ok = true;
     if min_len.is_some() || max_len.is_some() {
+        cx.deadline.check_before_long(s.as_bytes().len())?;
         let len = String::from_utf8_lossy(&s.as_bytes()).chars().count();
         if let Some(min) = min_len
             && len < min
@@ -1316,6 +1321,7 @@ pub fn install(lua: &Lua, lur: &Table, factory: &Function) -> Result<(), RunErro
                 let mut cx = Ctx {
                     find: &find,
                     lua: &lua,
+                    deadline: DeadlinePoll::new(&lua),
                     issues: Vec::new(),
                     truncated: false,
                 };

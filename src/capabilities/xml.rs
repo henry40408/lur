@@ -30,7 +30,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::capabilities::argcheck;
-use crate::runtime::RunError;
+use crate::runtime::{RunError, check_deadline};
 
 /// Index 0 is the document itself; it has no name and holds the root element.
 struct Doc {
@@ -298,11 +298,16 @@ impl Node {
             })
     }
 
-    /// Pre-order, so results stay in document order.
-    fn descendants(&self, of: u32, out: &mut Vec<u32>) {
+    /// Pre-order, so results stay in document order. An element already
+    /// `reached` brought its whole subtree with it, so it is not entered again:
+    /// nested starting points then cost the document once, not once each.
+    fn descendants(&self, of: u32, reached: &mut [bool], out: &mut Vec<u32>) {
         let mut stack: Vec<u32> = self.child_elems(of).collect();
         stack.reverse();
         while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut reached[i as usize], true) {
+                continue;
+            }
             out.push(i);
             let before = stack.len();
             stack.extend(self.child_elems(i));
@@ -310,25 +315,36 @@ impl Node {
         }
     }
 
-    fn select(&self, path: &str, fname: &str, first_only: bool) -> mlua::Result<Vec<Node>> {
+    /// The elements one step looks at, each once, in the order first reached.
+    fn candidates(&self, from: &[u32], descendant: bool) -> Vec<u32> {
+        if !descendant {
+            // Distinct elements have distinct children.
+            return from.iter().flat_map(|&i| self.child_elems(i)).collect();
+        }
+        let mut reached = vec![false; self.doc.nodes.len()];
+        let mut out = Vec::new();
+        for &i in from {
+            self.descendants(i, &mut reached, &mut out);
+        }
+        out
+    }
+
+    fn select(
+        &self,
+        lua: &Lua,
+        path: &str,
+        fname: &str,
+        first_only: bool,
+    ) -> mlua::Result<Vec<Node>> {
         let steps = parse_path(path, fname)?;
         let mut current = vec![self.idx];
         for step in &steps {
-            let mut candidates = Vec::new();
-            for &from in &current {
-                if step.descendant {
-                    self.descendants(from, &mut candidates);
-                } else {
-                    candidates.extend(self.child_elems(from));
-                }
-            }
-            let mut seen = vec![false; self.doc.nodes.len()];
-            current = candidates
+            // A path has as many steps as the script cares to write.
+            check_deadline(lua)?;
+            current = self
+                .candidates(&current, step.descendant)
                 .into_iter()
-                .filter(|i| {
-                    let hit = step.name == "*" || self.doc.nodes[*i as usize].name == step.name;
-                    hit && !std::mem::replace(&mut seen[*i as usize], true)
-                })
+                .filter(|i| step.name == "*" || self.doc.nodes[*i as usize].name == step.name)
                 .collect();
             if current.is_empty() {
                 break;
@@ -368,7 +384,7 @@ impl Node {
             [arg] => {
                 let path = string_arg(lua, arg.clone(), "lur.xml.text")?;
                 Ok(self
-                    .select(&path, "lur.xml.text", true)?
+                    .select(lua, &path, "lur.xml.text", true)?
                     .into_iter()
                     .next()
                     .map(|n| n.text()))
@@ -403,12 +419,12 @@ impl UserData for Node {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("select", |lua, this, path: Value| {
             let path = string_arg(lua, path, "lur.xml.select")?;
-            this.select(&path, "lur.xml.select", false)
+            this.select(lua, &path, "lur.xml.select", false)
         });
         methods.add_method("select_one", |lua, this, path: Value| {
             let path = string_arg(lua, path, "lur.xml.select_one")?;
             Ok(this
-                .select(&path, "lur.xml.select_one", true)?
+                .select(lua, &path, "lur.xml.select_one", true)?
                 .into_iter()
                 .next())
         });

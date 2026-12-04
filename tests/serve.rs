@@ -946,3 +946,15 @@ fn lur_tree_is_deeply_frozen_inside_a_serve_handler() {
         "writable tables reachable from `lur` in serve mode"
     );
 }
+
+#[test]
+fn a_response_table_may_answer_through_its_metatable() {
+    let s = serve(
+        "lur.serve.http('GET', '/x', function(req)\n\
+         \treturn setmetatable({ body = 'b' }, { __index = { status = 201 } })\n\
+         end)",
+    );
+    let resp = s.dispatch("GET", "/x", b"").expect("dispatch ok");
+    assert_eq!(resp.status, 201);
+    assert_eq!(resp.body, b"b");
+}

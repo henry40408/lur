@@ -16,8 +16,9 @@ use std::collections::HashSet;
 use ammonia::{Builder, UrlRelative};
 use mlua::{Error, Lua, Table, Value};
 
+use super::interrupt::{self, DeadlineReader};
 use crate::capabilities::argcheck;
-use crate::runtime::RunError;
+use crate::runtime::{RunError, deadline_error};
 
 pub fn install(lua: &Lua, html: &Table) -> Result<(), RunError> {
     let f = lua.create_function(|lua, (text, opts): (Value, Option<Table>)| {
@@ -42,7 +43,10 @@ pub fn install(lua: &Lua, html: &Table) -> Result<(), RunError> {
         if let Some(base) = base {
             builder.url_relative(UrlRelative::RewriteWithBase(parse_base(&base)?));
         }
-        Ok(builder.clean(&text).to_string())
+        let clean = builder
+            .clean_from_reader(DeadlineReader::new(lua, &text))
+            .map_err(|_expired| deadline_error())?;
+        interrupt::collect(lua, |out| clean.write_to(out))
     })?;
     html.set("sanitize", f).map_err(RunError::from)
 }

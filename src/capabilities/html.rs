@@ -27,12 +27,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ego_tree::NodeId;
+use html5ever::serialize::TraversalScope;
 use mlua::{Error, Lua, Table, UserData, UserDataMethods, Value, Variadic};
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Html};
 
 use crate::capabilities::argcheck;
 use crate::runtime::RunError;
+use query::Query;
 
+mod interrupt;
+mod query;
 mod sanitize;
 
 /// Parsed documents kept per thread.
@@ -51,18 +55,18 @@ struct Source {
 }
 
 impl Source {
-    fn tree(&self) -> Rc<Html> {
+    fn tree(&self, lua: &Lua) -> mlua::Result<Rc<Html>> {
         CACHE.with_borrow_mut(|cache| {
             if let Some(pos) = cache.iter().position(|(id, _)| *id == self.id) {
                 let entry = cache.remove(pos);
                 let html = Rc::clone(&entry.1);
                 cache.insert(0, entry);
-                return html;
+                return Ok(html);
             }
-            let html = Rc::new(Html::parse_document(&self.text));
+            let html = Rc::new(interrupt::parse_document(lua, &self.text)?);
             cache.insert(0, (self.id, Rc::clone(&html)));
             cache.truncate(CACHE_SLOTS);
-            html
+            Ok(html)
         })
     }
 }
@@ -85,9 +89,10 @@ impl Node {
     /// Run `f` with the element this node points at (`None` for the document root).
     fn with_element<R>(
         &self,
+        lua: &Lua,
         f: impl FnOnce(&Html, Option<ElementRef<'_>>) -> R,
     ) -> mlua::Result<R> {
-        let html = self.source.tree();
+        let html = self.source.tree(lua)?;
         let node = html
             .tree
             .get(self.id)
@@ -95,23 +100,16 @@ impl Node {
         Ok(f(&html, ElementRef::wrap(node)))
     }
 
-    fn select(&self, css: &str, first_only: bool) -> mlua::Result<Vec<Node>> {
-        let selector = Selector::parse(css)
-            .map_err(|e| Error::runtime(format!("lur.html: invalid selector '{css}': {e}")))?;
-        self.with_element(|html, el| {
-            let ids = |iter: &mut dyn Iterator<Item = ElementRef<'_>>| -> Vec<Node> {
-                let found = iter.map(|e| self.derive(e.id()));
-                if first_only {
-                    found.take(1).collect()
-                } else {
-                    found.collect()
-                }
-            };
-            match el {
-                Some(el) => ids(&mut el.select(&selector)),
-                None => ids(&mut html.select(&selector)),
-            }
-        })
+    fn select(&self, lua: &Lua, css: &str, first_only: bool) -> mlua::Result<Vec<Node>> {
+        let query = Query::parse(css)?;
+        let limit = if first_only { 1 } else { usize::MAX };
+        self.with_element(lua, |html, el| {
+            query
+                .matches_in(lua, html, el)
+                .take(limit)
+                .map(|found| found.map(|e| self.derive(e.id())))
+                .collect()
+        })?
     }
 }
 
@@ -129,11 +127,11 @@ impl Node {
         // `nil` when nothing matches, `""` when the match has no text.
         if matches!(opts, Value::String(_)) {
             let css = css_arg(lua, opts, "lur.html.text")?;
-            let Some(found) = self.select(&css, true)?.into_iter().next() else {
+            let Some(found) = self.select(lua, &css, true)?.into_iter().next() else {
                 return Ok(None);
             };
             return found
-                .with_element(|html, el| {
+                .with_element(lua, |html, el| {
                     el.unwrap_or_else(|| html.root_element())
                         .text()
                         .collect::<String>()
@@ -141,7 +139,7 @@ impl Node {
                 .map(Some);
         }
         let trim = text_opts(lua, opts)?;
-        self.with_element(|html, el| {
+        self.with_element(lua, |html, el| {
             let el = el.unwrap_or_else(|| html.root_element());
             let text = el.text().collect::<String>();
             if trim { text.trim().to_owned() } else { text }
@@ -162,11 +160,13 @@ impl Node {
         let name = name
             .to_str()
             .map_err(|e| Error::runtime(format!("lur.html.attr: {e}")))?;
-        self.with_element(|_, el| el.and_then(|e| e.value().attr(&name).map(str::to_owned)))
+        self.with_element(lua, |_, el| {
+            el.and_then(|e| e.value().attr(&name).map(str::to_owned))
+        })
     }
 
     fn attrs(&self, lua: &Lua) -> mlua::Result<Table> {
-        let pairs: Vec<(String, String)> = self.with_element(|_, el| {
+        let pairs: Vec<(String, String)> = self.with_element(lua, |_, el| {
             el.map_or_default(|e| {
                 e.value()
                     .attrs()
@@ -186,35 +186,42 @@ impl UserData for Node {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("select", |lua, this, css: Value| {
             let css = css_arg(lua, css, "lur.html.select")?;
-            this.select(&css, false)
+            this.select(lua, &css, false)
         });
         methods.add_method("select_one", |lua, this, css: Value| {
             let css = css_arg(lua, css, "lur.html.select_one")?;
-            Ok(this.select(&css, true)?.into_iter().next())
+            Ok(this.select(lua, &css, true)?.into_iter().next())
         });
         methods.add_method("text", |lua, this, args: Variadic<Value>| {
             this.text(lua, args)
         });
-        methods.add_method("html", |_, this, ()| {
-            this.with_element(|html, el| el.map_or_else(|| html.html(), |e| e.html()))
+        methods.add_method("html", |lua, this, ()| {
+            let scope = TraversalScope::IncludeNode;
+            this.with_element(lua, |html, el| match el {
+                Some(el) => interrupt::serialize(lua, &el, scope),
+                None => interrupt::serialize(lua, html, scope),
+            })?
         });
-        methods.add_method("inner_html", |_, this, ()| {
-            this.with_element(|html, el| el.unwrap_or_else(|| html.root_element()).inner_html())
+        methods.add_method("inner_html", |lua, this, ()| {
+            this.with_element(lua, |html, el| {
+                let el = el.unwrap_or_else(|| html.root_element());
+                interrupt::serialize(lua, &el, TraversalScope::ChildrenOnly(None))
+            })?
         });
-        methods.add_method("tag", |_, this, ()| {
-            this.with_element(|_, el| el.map(|e| e.value().name().to_owned()))
+        methods.add_method("tag", |lua, this, ()| {
+            this.with_element(lua, |_, el| el.map(|e| e.value().name().to_owned()))
         });
         methods.add_method("attr", |lua, this, name: Value| this.attr(lua, name));
         methods.add_method("attrs", |lua, this, ()| this.attrs(lua));
-        methods.add_method("parent", |_, this, ()| {
-            this.with_element(|_, el| {
+        methods.add_method("parent", |lua, this, ()| {
+            this.with_element(lua, |_, el| {
                 el.and_then(|e| e.parent())
                     .and_then(ElementRef::wrap)
                     .map(|p| this.derive(p.id()))
             })
         });
-        methods.add_method("children", |_, this, ()| {
-            this.with_element(|html, el| {
+        methods.add_method("children", |lua, this, ()| {
+            this.with_element(lua, |html, el| {
                 let el = el.unwrap_or_else(|| html.root_element());
                 el.child_elements()
                     .map(|c| this.derive(c.id()))
@@ -264,13 +271,13 @@ fn css_arg(lua: &Lua, value: Value, fname: &str) -> mlua::Result<String> {
 }
 
 /// The document node `lur.html.parse` returns; also used by `res.html()`.
-pub(crate) fn parse_document(text: String) -> Node {
+pub(crate) fn parse_document(lua: &Lua, text: String) -> mlua::Result<Node> {
     let source = Arc::new(Source {
         id: NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed),
         text: text.into_boxed_str(),
     });
-    let root = source.tree().tree.root().id();
-    Node { source, id: root }
+    let root = source.tree(lua)?.tree.root().id();
+    Ok(Node { source, id: root })
 }
 
 pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
@@ -288,7 +295,7 @@ pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
             },
         )?;
         let text = String::from_utf8_lossy(&text.as_bytes()).into_owned();
-        Ok(parse_document(text))
+        parse_document(lua, text)
     })?;
     html.set("parse", parse)?;
     sanitize::install(lua, &html)?;

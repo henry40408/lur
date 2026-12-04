@@ -159,7 +159,7 @@ Exit status: the script's top-level `return` sets it (a number as-is, `nil`/`fal
 | --- | --- | --- | --- |
 | `--bind` | ADDR | `127.0.0.1:8080` | Listener address (env `BIND`; the container image sets `0.0.0.0:8080`). |
 | `--pool-size` | N | CPU count | Pre-warmed VMs; caps concurrent requests. |
-| `--timeout` | DURATION | none | Per-request limit; timeout → `503`. |
+| `--timeout` | DURATION | none | Per-request limit, covering the handler and the reading of the table it returns; timeout → `503`. |
 | `--max-body` | SIZE | none | Max request body; larger → `413`. |
 | `--shutdown-grace` | DURATION | `10s` | Drain window on `SIGTERM`/`SIGINT`. |
 | `--log-format` | `full`/`compact`/`pretty`/`json` | `full` | Log format (env `LOG_FORMAT`). Filter with `RUST_LOG` (default `error,lur=info`). |

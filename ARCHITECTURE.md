@@ -48,6 +48,7 @@ One binary, two modes, one shared core:
 | `src/units.rs` | `parse_size` (binary, ×1024) and `parse_duration` for clap. |
 | `src/capabilities/` | One submodule per `lur.*` table; `mod.rs::install` orchestrates. |
 | `src/capabilities/storage/` | Backend seam: `Backend`/`Transaction` enums (`Sqlite`/`Postgres`), lazy `Shared` handle, `ExecResult`; `sqlite.rs` and `postgres.rs` own all backend-specific SQL, binding, row mapping, transactions, and kv. |
+| `src/capabilities/html/{interrupt,query}.rs` | HTML parsing, serializing and CSS queries that stop at the deadline. |
 | `src/capabilities/http/redirect.rs` | Follows `lur.http` redirects: policy check per hop, method rewrite, headers bound to an origin. |
 | `src/capabilities/db.rs` | `lur.db` (`exec`/`query`/`tx`) over `storage::Backend`; hands `storage::Shared` to `kv`. |
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |
@@ -109,6 +110,14 @@ Applied in `Runtime::guarded` (one-shot) and `call_handler` (server), both throu
 for its end-of-run cleanup). Errors are classified as out-of-memory → `RunError::OutOfMemory`,
 past-deadline → `Timeout`, else `Script`.
 
+Neither layer reaches into a long native call, so one whose cost can grow far faster than
+its input checks the deadline itself (`runtime::check_deadline` / `DeadlinePoll`): HTML
+parsing, serializing and CSS queries, JSON encoding and `lur.validate` (shared tables and
+schemas describe far more work than they hold), and each step of an XML path. In server
+mode `call_handler` also covers reading the returned response table, which can run script
+code through `__index`. The checks sit between pieces of work (a read of input, a candidate
+element, a value), so each such piece still runs to its end.
+
 Cancelling a Lua call must run its host futures' drop guards *now* (a `fetch` leader hands off
 in its `Drop`; pooled VMs are reused, not dropped). mlua runs every async host call from a
 small Lua poll loop (`=__mlua_async_poll`); if that loop raises, the Lua thread dies with the
@@ -141,6 +150,13 @@ happening:
   belt-and-braces no test can catch: with the skip, mlua's terminate resume already starts in
   the poll frame, and the memory cap failing inside that frame needs an allocation at exactly
   that point, which cannot be forced. They cost nothing on a normal run.
+- **Why native calls poll.** Rejected: capping input sizes, which refuses honest large
+  documents and says nothing about shared tables, and running the call on another thread
+  to abandon it, since nothing could stop that thread.
+- **Why `scraper`'s walks are written out.** Its parser, serializer and selector iterators
+  take no hook, so `lur.html` feeds the parser through a reader and the serializer into a
+  writer that check the time, and walks the tree itself for queries, matching with
+  `selectors`. Unit tests compare each against `scraper`'s own result.
 - **Rejected:** a GC after every run (hot-path cost); a GC loop alone (one collection only
   frees one level of nested `lur.async` tasks).
 
@@ -240,7 +256,7 @@ Params are percent-decoded to raw bytes as `req.params`.
 3. `checkout()`, `build_req` (`method`, `path`, `params`, `query`/`query_all`, `headers`,
    `cookies`, `body`, streaming `read`, `json()`), then `call_handler` under the two-layer
    timeout.
-4. Returned table → `response_from` (`status` default 200, must be 100–599; `headers`
+4. Returned table → `response_from`, still under that timeout (`status` default 200, must be 100–599; `headers`
    expanded to validated pairs, CR/LF and framing headers rejected; `body` default
    empty); timeout → **503**; uncaught `lur.serve.abort` → its status with a JSON body;
    other Lua error or bad return → logged, **500**. Handler errors never bring the server
