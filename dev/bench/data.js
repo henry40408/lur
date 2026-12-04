@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796145036819,
+  "lastUpdate": 1796383184032,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -11885,6 +11885,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 388979,
             "range": "± 1945",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd84204ce4141bf5e55bae9843cdc1b64d630ece",
+          "message": "chore(deps): ignore the pin-project-lite 0.2.17 yank during cooldown (#282)\n\npin-project-lite 0.2.7 through 0.2.18 were yanked, which fails the\ncargo-deny gate. The only newer release, 0.2.19, is younger than the\nseven-day dependency cooldown, so the yank is ignored until it has\ncleared. Tracked in #281.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-12-04T19:13:37+08:00",
+          "tree_id": "025f1e2d42aa4838bab3e0a7cf824899a848dc21",
+          "url": "https://github.com/henry40408/lur/commit/cd84204ce4141bf5e55bae9843cdc1b64d630ece"
+        },
+        "date": 1796383183583,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 177581,
+            "range": "± 12848",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3138,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 258683,
+            "range": "± 13318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 14144472,
+            "range": "± 751363",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2168713,
+            "range": "± 25052",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1269511,
+            "range": "± 110520",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1328624,
+            "range": "± 49880",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2100423,
+            "range": "± 29386",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1091574,
+            "range": "± 19054",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1366375,
+            "range": "± 52926",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 7700,
+            "range": "± 107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 8170,
+            "range": "± 398",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 11518,
+            "range": "± 135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 327168,
+            "range": "± 6362",
             "unit": "ns/iter"
           }
         ]
