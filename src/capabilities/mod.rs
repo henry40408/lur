@@ -63,7 +63,7 @@ pub fn install(
     feed::install(lua, &lur)?;
     validate::install(lua, &lur, &factory)?;
     io::install(lua, &lur)?;
-    fs::install(lua, &lur, config.policy.clone())?;
+    fs::install(lua, &lur, config.policy.clone(), config.memory_limit)?;
     http::install(
         lua,
         &lur,

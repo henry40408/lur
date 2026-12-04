@@ -26,10 +26,18 @@ use crate::capabilities::argcheck;
 use crate::policy::Policy;
 use crate::runtime::RunError;
 
-pub fn install(lua: &Lua, lur: &Table, policy: Arc<Policy>) -> Result<(), RunError> {
+/// `memory_limit` (0 = unlimited) bounds what `read` returns: a longer file could not be held as
+/// a Lua string anyway.
+pub fn install(
+    lua: &Lua,
+    lur: &Table,
+    policy: Arc<Policy>,
+    memory_limit: usize,
+) -> Result<(), RunError> {
     let fs = lua.create_table()?;
 
-    let read = read_fn(lua, policy.clone())?;
+    let max_read = (memory_limit > 0).then_some(memory_limit);
+    let read = read_fn(lua, policy.clone(), max_read)?;
     fs.set("read", read)?;
 
     let write = write_fn(lua, policy)?;
@@ -56,7 +64,11 @@ fn string_arg(
     )
 }
 
-fn read_fn(lua: &Lua, policy: Arc<Policy>) -> mlua::Result<mlua::Function> {
+fn read_fn(
+    lua: &Lua,
+    policy: Arc<Policy>,
+    max_read: Option<usize>,
+) -> mlua::Result<mlua::Function> {
     lua.create_function(move |lua, path: Value| {
         let path = string_arg(lua, path, "lur.fs.read", 1)?;
         let requested = bytes_to_path(&path.as_bytes());
@@ -64,7 +76,7 @@ fn read_fn(lua: &Lua, policy: Arc<Policy>) -> mlua::Result<mlua::Function> {
             .open_read(&requested)
             .map_err(|e| Error::runtime(e.to_string()))?;
         let data = file
-            .read()
+            .read(max_read)
             .map_err(|e| Error::runtime(format!("lur.fs.read: {e}")))?;
         lua.create_string(&data)
     })
