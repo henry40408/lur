@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796384462079,
+  "lastUpdate": 1796392137439,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12317,6 +12317,126 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 245025,
             "range": "± 1531",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d724a27c5a4255ff91dfa0377b14c6911dfe45e3",
+          "message": "fix(html)!: count the tree lur.html.sanitize builds against --memory (#287)\n\nammonia builds a tree of its own that nothing watched, and HTML can make\nthat tree far larger than the page: formatting elements left open are\nopened again in each block that follows.\n\nParse the page once beforehand through the counting sink, set up and read\nas ammonia's parser is, add what cleaning copies, and hold that charge\nwhile ammonia works. The sink now also looks at the budget as parse\nerrors pile up, which happens without any node being made.\n\nBREAKING CHANGE: a call whose estimated tree does not fit the memory\nlimit now fails with a memory error. A call takes about 70% longer.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T21:43:51+08:00",
+          "tree_id": "f0a50b7892d5936827c66f0850bb7669698bd0a3",
+          "url": "https://github.com/henry40408/lur/commit/d724a27c5a4255ff91dfa0377b14c6911dfe45e3"
+        },
+        "date": 1796392137042,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 241233,
+            "range": "± 6986",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3506,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 363812,
+            "range": "± 26125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16210530,
+            "range": "± 72690",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2434645,
+            "range": "± 21974",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1444546,
+            "range": "± 10888",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1481955,
+            "range": "± 18540",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2177314,
+            "range": "± 34865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1287577,
+            "range": "± 9256",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1632519,
+            "range": "± 14127",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 8681,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9211,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 13375,
+            "range": "± 154",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 385227,
+            "range": "± 6574",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 839293,
+            "range": "± 5666",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 77145808,
+            "range": "± 1030733",
             "unit": "ns/iter"
           }
         ]
