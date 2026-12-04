@@ -449,6 +449,26 @@ fn wrong_allow_type_in_config_exits_two_under_any_profile() {
 }
 
 #[test]
+fn unknown_config_key_exits_two_under_any_profile() {
+    for (contents, key) in [
+        ("fs_read = [\"/tmp\"]\n", "`fs_read`"),
+        ("[allow]\nfs_raed = [\"/tmp\"]\n", "`allow.fs_raed`"),
+    ] {
+        let (_dir, cfg) = write_config(contents);
+        for profile in ["--strict", "--loose"] {
+            lur()
+                .arg(profile)
+                .arg("--config")
+                .arg(&cfg)
+                .arg(fixture("ok.lua"))
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(format!("unknown key {key}")));
+        }
+    }
+}
+
+#[test]
 fn env_rule_containing_equals_exits_two_without_echoing_the_value() {
     let refused = || {
         predicate::str::contains("invalid env allowlist name `LUR_TEST_VAR=...`")
