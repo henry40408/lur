@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796383601692,
+  "lastUpdate": 1796384009769,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12101,6 +12101,114 @@ window.BENCHMARK_DATA = {
             "name": "serve_dispatch_global_loop_10k",
             "value": 298813,
             "range": "± 5582",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f09e140190fd15dbb065c57838696d0be1a7cc73",
+          "message": "fix: end a run past --timeout when a standard stream is stuck (#280)\n\nA read of stdin, or a write to a stdout or stderr that nothing reads,\nwaits in a syscall that neither timeout layer can interrupt, so such a\nrun never ended.\n\nReads of stdin now wait with poll until the run's deadline. For\neverything else, a thread watches a script run and ends the process one\nsecond past --timeout, after trying to write out what is buffered.\nPolling before each write was measured first and made print and large\nwrites to a pipe about seven times slower.\n\nA script run also no longer waits for Tokio's blocking pool when it\nends. A name lookup still running there held a finished run for seconds,\nwhich the new time limit on the process would have reported as 124.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY",
+          "timestamp": "2026-12-04T19:28:44+08:00",
+          "tree_id": "bbd300b71500fc17e7f2a9c6748f6a1495b18717",
+          "url": "https://github.com/henry40408/lur/commit/f09e140190fd15dbb065c57838696d0be1a7cc73"
+        },
+        "date": 1796384005965,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 287328,
+            "range": "± 3175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4025,
+            "range": "± 306",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 147695,
+            "range": "± 5331",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 15100214,
+            "range": "± 346767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2591676,
+            "range": "± 19809",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1436074,
+            "range": "± 15464",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1595116,
+            "range": "± 24689",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2166009,
+            "range": "± 45607",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1098234,
+            "range": "± 7204",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1235001,
+            "range": "± 28134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 9038,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9501,
+            "range": "± 192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12746,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 241150,
+            "range": "± 2063",
             "unit": "ns/iter"
           }
         ]
