@@ -3,6 +3,7 @@
 //! offer no place for the check. Matching is still `selectors`', with one
 //! cache per query, so `:nth-*` and `:has` cost what they did.
 
+use cssparser::ToCss;
 use mlua::Lua;
 use scraper::error::SelectorErrorKind;
 use scraper::selector::{Parser, Simple};
@@ -18,10 +19,7 @@ use crate::runtime::{DeadlinePoll, check_deadline};
 /// A comma-separated selector group.
 pub(super) struct Query {
     selectors: SelectorList<Simple>,
-    /// With `:has`, one element can cost too much to leave a stride of them
-    /// unchecked. `selectors` has no flag for it, and a needless check only
-    /// costs time, so the text decides.
-    check_every_element: bool,
+    uses_has: bool,
 }
 
 impl Query {
@@ -32,10 +30,19 @@ impl Query {
                     let e = SelectorErrorKind::from(e);
                     mlua::Error::runtime(format!("lur.html: invalid selector '{css}': {e}"))
                 })?;
+        // `selectors` has no flag for `:has`. Its own spelling of the parsed list is
+        // searched, because the source may say `:HAS(` or use escapes. A quoted
+        // ":has(" counts too, which only errs on the careful side.
+        let uses_has = selectors.to_css_string().contains(":has(");
         Ok(Self {
             selectors,
-            check_every_element: css.to_ascii_lowercase().contains(":has("),
+            uses_has,
         })
+    }
+
+    /// Whether any selector of the group has a `:has`.
+    pub(super) fn uses_has(&self) -> bool {
+        self.uses_has
     }
 
     /// The matches under `scope` (itself excluded), or in all of `html`
@@ -51,7 +58,9 @@ impl Query {
         let mut poll = DeadlinePoll::new(lua);
         std::iter::from_fn(move || {
             for element in candidates.by_ref() {
-                let checked = if self.check_every_element {
+                // With `:has`, one element can cost too much to leave a stride of
+                // them unchecked.
+                let checked = if self.uses_has {
                     check_deadline(lua)
                 } else {
                     poll.step()

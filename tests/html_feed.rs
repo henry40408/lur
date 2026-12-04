@@ -91,6 +91,41 @@ end
 }
 
 #[test]
+fn html_has_is_refused_on_deeply_nested_documents() {
+    run(r#"
+local doc = lur.html.parse(string.rep("<object>", 20000) .. "<span></span>")
+local queries = {
+  function() return doc:select(":has(span object)") end,
+  function() return doc:select_one("object:not(:has(b))") end,
+  function() return doc:text(":is(:has(b))") end,
+  function() return doc:select(":HAS(b)") end,
+  function() return doc:select(":h\\61s(b)") end,
+  function() return doc:select_one("span"):select("object:has(b) i") end,
+}
+for i, query in ipairs(queries) do
+  local ok, err = pcall(query)
+  assert(not ok and tostring(err):find("':has' needs a document nested at most 1024", 1, true),
+    i .. ": " .. tostring(err))
+end
+assert(#doc:select("span") == 1, "other selectors still work")
+assert(#doc:select('[title=":has"]') == 0)
+"#);
+}
+
+#[test]
+fn html_has_depth_limit_is_inclusive() {
+    run(r#"
+-- html, body and span add three elements to the objects.
+local function nested(objects)
+  return lur.html.parse(string.rep("<object>", objects) .. "<span></span>")
+end
+assert(#nested(1021):select("body:has(span)") == 1)
+local ok, err = pcall(function() return nested(1022):select("body:has(span)") end)
+assert(not ok and tostring(err):find("this one is 1025", 1, true), tostring(err))
+"#);
+}
+
+#[test]
 fn html_rejects_bad_input() {
     run(r#"
 local ok, err = pcall(function() return lur.html.parse("<p>x</p>"):select("p[") end)
