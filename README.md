@@ -151,6 +151,9 @@ holds for that VM outside the heap, so a VM may take about twice `--memory`:
 - documents parsed by `lur.html` (their text, and a cached tree for each) and `lur.xml`,
   for as long as the script can reach them;
 - the markup `html()` and `inner_html()` write out, while they write;
+- the tree `lur.html.sanitize` works on and the markup it returns, while it runs. HTML can
+  make that tree far larger than its source: formatting elements left open are opened again
+  in each block that follows. The page is parsed once beforehand, to count the tree;
 - the copies made while `lur.json.encode` (also behind JSON request and response bodies)
   and `lur.feed` run;
 - the tasks of a running `lur.async` combinator given more than 16 of them, roughly 600

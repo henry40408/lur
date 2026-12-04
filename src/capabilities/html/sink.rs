@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
+use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 
 use ego_tree::NodeId;
@@ -22,6 +23,7 @@ use html5ever::{Attribute, QualName};
 use mlua::Lua;
 use scraper::{Html, HtmlTreeSink, Node};
 
+use super::cleaning::Cleaning;
 use crate::host_memory::{Charge, Meter};
 use crate::runtime::check_deadline;
 
@@ -29,7 +31,7 @@ use crate::runtime::check_deadline;
 /// many small nodes. A class takes its place in a list the element makes when it
 /// is first matched by class.
 const NODE_BYTES: usize = 140;
-const ATTR_BYTES: usize = 64;
+pub(super) const ATTR_BYTES: usize = 64;
 const CLASS_BYTES: usize = 8;
 const ERROR_BYTES: usize = 32;
 
@@ -38,6 +40,10 @@ const CHARGE_STEP: usize = 64 * 1024;
 
 /// Changes to a tree between looks at the time.
 const CHANGES_PER_CHECK: u32 = 1024;
+
+/// Errors between one count and the next: so many take far less than a step to
+/// hold, and a page may have one for every few bytes.
+const ERRORS_PER_COUNT: usize = 256;
 
 /// Why a sink unwound.
 struct Stopped(mlua::Error);
@@ -58,6 +64,10 @@ pub(super) fn unless_stopped<T>(parse: impl FnOnce() -> mlua::Result<T>) -> mlua
 pub(super) struct CountedSink<'a> {
     inner: HtmlTreeSink,
     tally: RefCell<Tally<'a>>,
+    /// The `MathML` integration points, kept only for a tree built as the
+    /// sanitizer's parser builds it: `scraper` forgets them, and what they hold
+    /// is parsed as HTML only where they are known.
+    integration_points: Option<RefCell<HashSet<NodeId>>>,
 }
 
 impl<'a> CountedSink<'a> {
@@ -70,7 +80,17 @@ impl<'a> CountedSink<'a> {
                 size: TreeSize::default(),
                 changes: 0,
             }),
+            integration_points: None,
         }
+    }
+
+    /// One that builds as the sanitizer's parser does, and also counts what
+    /// cleaning the tree would add.
+    pub(super) fn like_sanitizer(lua: &'a Lua, cleaning: Cleaning) -> Self {
+        let mut sink = Self::new(lua);
+        sink.integration_points = Some(RefCell::default());
+        sink.tally.get_mut().size.cleaning = Some(cleaning);
+        sink
     }
 
     /// Count input about to be parsed, which bounds the text the nodes hold.
@@ -125,13 +145,18 @@ struct TreeSize {
     input: usize,
     nodes: usize,
     attr_bytes: usize,
+    /// For a tree that is going to be cleaned.
+    cleaning: Option<Cleaning>,
 }
 
 impl TreeSize {
     fn measure(&mut self, html: &Html) -> usize {
         let nodes = html.tree.values().len();
         let added = html.tree.values().rev().take(nodes - self.nodes);
-        self.attr_bytes += added.map(attr_bytes).sum::<usize>();
+        let cleaning = self.cleaning;
+        self.attr_bytes += added
+            .map(|node| attr_bytes(node) + cleaning.map_or(0, |cleaning| cleaning.bytes(node)))
+            .sum::<usize>();
         self.nodes = nodes;
         self.input + nodes * NODE_BYTES + self.attr_bytes + html.errors.len() * ERROR_BYTES
     }
@@ -149,7 +174,7 @@ fn attr_bytes(node: &Node) -> usize {
 }
 
 /// Every method [`HtmlTreeSink`] defines, handed on to it, so the tree is the
-/// one it would build alone.
+/// one it would build alone, unless it is built like the sanitizer's.
 impl TreeSink for CountedSink<'_> {
     type Output = mlua::Result<(Html, Charge)>;
     type Handle = NodeId;
@@ -168,6 +193,10 @@ impl TreeSink for CountedSink<'_> {
 
     fn parse_error(&self, msg: Cow<'static, str>) {
         self.inner.parse_error(msg);
+        let errors = self.inner.0.borrow().errors.len();
+        if errors.is_multiple_of(ERRORS_PER_COUNT) {
+            self.count();
+        }
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
@@ -187,7 +216,11 @@ impl TreeSink for CountedSink<'_> {
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+        let integration_point = flags.mathml_annotation_xml_integration_point;
         let element = self.inner.create_element(name, attrs, flags);
+        if integration_point && let Some(points) = &self.integration_points {
+            points.borrow_mut().insert(element);
+        }
         self.count();
         element
     }
@@ -256,7 +289,33 @@ impl TreeSink for CountedSink<'_> {
         self.inner.get_template_contents(target)
     }
 
+    fn is_mathml_annotation_xml_integration_point(&self, target: &NodeId) -> bool {
+        let points = self.integration_points.as_ref();
+        points.is_some_and(|points| points.borrow().contains(target))
+    }
+
     fn mark_script_already_started(&self, node: &NodeId) {
         self.inner.mark_script_already_started(node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_memory;
+
+    /// Input such as a run of NULs adds errors and no nodes.
+    #[test]
+    fn errors_alone_stop_a_sink() {
+        let lua = Lua::new();
+        host_memory::install(&lua, CHARGE_STEP);
+        let sink = CountedSink::new(&lua);
+        let stopped = unless_stopped(|| {
+            for _ in 0..CHARGE_STEP {
+                sink.parse_error(Cow::Borrowed("x"));
+            }
+            Ok(())
+        });
+        assert!(stopped.is_err());
     }
 }

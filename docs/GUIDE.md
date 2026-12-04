@@ -13,8 +13,8 @@ database or piped input. Server-mode examples are loaded as one app and sent req
 - Every `lur.*` table is read-only: assigning into one raises. Copy into a local
   table to modify.
 - `--memory` also bounds, by the same amount again, what `lur` holds outside the Lua
-  heap: parsed documents, encodings in progress and `lur.async` tasks (see
-  [Memory](../README.md#memory)). Keep only the documents you still need.
+  heap: parsed documents, sanitizing and encoding in progress, and `lur.async` tasks
+  (see [Memory](../README.md#memory)). Keep only the documents you still need.
 
 ```lua
 assert(not pcall(function() lur.json.encode = nil end))

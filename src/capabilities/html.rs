@@ -43,6 +43,7 @@ use crate::host_memory::{Charge, Meter};
 use crate::runtime::RunError;
 use query::Query;
 
+mod cleaning;
 mod interrupt;
 mod nesting;
 mod query;

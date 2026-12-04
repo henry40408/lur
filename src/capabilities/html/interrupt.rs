@@ -11,12 +11,14 @@ use html5ever::driver::ParseOpts;
 use html5ever::serialize::{Serialize, SerializeOpts, TraversalScope};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tokenizer::TokenizerOpts;
+use html5ever::{QualName, local_name, ns};
 use mlua::Lua;
 use scraper::Html;
 
+use super::cleaning::Cleaning;
 use super::sink::{self, CountedSink};
 use crate::host_memory::{Charge, Meter};
-use crate::runtime::check_deadline;
+use crate::runtime::{check_deadline, deadline_error};
 
 const INPUT_PER_CHECK: usize = 4096;
 
@@ -27,6 +29,31 @@ const BYTE_ORDER_MARK: char = '\u{feff}';
 /// caller's to keep with it.
 pub(super) fn parse_document(lua: &Lua, text: &str) -> mlua::Result<(Html, Charge)> {
     sink::unless_stopped(|| parse_pieces(lua, text))
+}
+
+/// The charge for the tree `ammonia` builds from `text`, found by building it
+/// here and dropping it. `ammonia` does not share its parser, so this one is made
+/// and read the same way: any difference can make another tree. With these
+/// default options, for one, a U+FEFF right after a `</script>` is dropped.
+pub(super) fn count_sanitizer_tree(
+    lua: &Lua,
+    text: &str,
+    cleaning: Cleaning,
+) -> mlua::Result<Charge> {
+    sink::unless_stopped(|| {
+        let sink = CountedSink::like_sanitizer(lua, cleaning);
+        // Twice: cleaning copies each distinct id, and the length of the input
+        // is about the most those can add up to.
+        sink.count_input(2 * text.len());
+        let context = QualName::new(None, ns!(html), local_name!("div"));
+        let opts = ParseOpts::default();
+        let parser = html5ever::driver::parse_fragment(sink, opts, context, vec![], false);
+        let read = parser
+            .from_utf8()
+            .read_from(&mut DeadlineReader::new(lua, text));
+        let (_tree, charge) = read.map_err(|_expired| deadline_error())??;
+        Ok(charge)
+    })
 }
 
 fn parse_pieces(lua: &Lua, text: &str) -> mlua::Result<(Html, Charge)> {

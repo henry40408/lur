@@ -53,6 +53,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/` | One submodule per `lur.*` table; `mod.rs::install` orchestrates. |
 | `src/capabilities/storage/` | Backend seam: `Backend`/`Transaction` enums (`Sqlite`/`Postgres`), lazy `Shared` handle, `ExecResult`; `sqlite.rs` and `postgres.rs` own all backend-specific SQL, binding, row mapping, transactions, and kv. |
 | `src/capabilities/html/{interrupt,sink,query}.rs` | HTML parsing, serializing and CSS queries that stop at the deadline; parsing and serializing also stop at the host memory budget. |
+| `src/capabilities/html/cleaning.rs` | What `ammonia` copies as it cleans, added to the count of the tree `lur.html.sanitize` builds beforehand; it follows `ammonia`'s code, so recheck it when upgrading. |
 | `src/capabilities/http/redirect.rs` | Follows `lur.http` redirects: policy check per hop, method rewrite, headers bound to an origin. |
 | `src/capabilities/db.rs` | `lur.db` (`exec`/`query`/`tx`) over `storage::Backend`; hands `storage::Shared` to `kv`. |
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |

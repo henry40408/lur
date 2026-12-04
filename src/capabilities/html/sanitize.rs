@@ -10,12 +10,21 @@
 //! also allows `ftp`, `tel`, `magnet`, …), and `opts.base` to `http`/`https`: ammonia applies
 //! the scheme list to URLs as written, not to the result of resolving them. Not done: custom
 //! tag/attribute allowlists and returning a node instead of a string.
+//!
+//! **Memory**: HTML lets a tree grow with the square of its input, and `ammonia` builds its
+//! tree out of sight. So the same tree is built here first, counted against the VM's host
+//! budget as it grows ([`cleaning`](super::cleaning) adds what cleaning copies), and
+//! dropped; its charge is kept while `ammonia` works and the output is written. A call takes
+//! about 70% longer for it. Rejected: a scan of the input to tell when the count can be
+//! skipped, which has to foresee all that the parser and the sanitizer may copy. Rejected:
+//! a counting global allocator, which cannot refuse an allocation without ending the process.
 
 use std::collections::HashSet;
 
 use ammonia::{Builder, UrlRelative};
 use mlua::{Error, Lua, Table, Value};
 
+use super::cleaning::Cleaning;
 use super::interrupt::{self, DeadlineReader};
 use crate::capabilities::argcheck;
 use crate::runtime::{RunError, deadline_error};
@@ -38,10 +47,15 @@ pub fn install(lua: &Lua, html: &Table) -> Result<(), RunError> {
                 .map_err(|e| Error::runtime(format!("lur.html.sanitize: base: {e}")))?,
             None => None,
         };
+        let base = base.map(|base| parse_base(&base)).transpose()?;
+        let cleaning = Cleaning {
+            base_len: base.as_ref().map(|base| base.as_str().len()),
+        };
+        let _tree = interrupt::count_sanitizer_tree(lua, &text, cleaning)?;
         let mut builder = Builder::default();
         builder.url_schemes(HashSet::from(["http", "https", "mailto"]));
         if let Some(base) = base {
-            builder.url_relative(UrlRelative::RewriteWithBase(parse_base(&base)?));
+            builder.url_relative(UrlRelative::RewriteWithBase(base));
         }
         let clean = builder
             .clean_from_reader(DeadlineReader::new(lua, &text))
