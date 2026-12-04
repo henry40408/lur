@@ -43,6 +43,7 @@ One binary, two modes, one shared core:
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
 | `src/host_memory.rs` | Per-VM budget for memory native code holds outside the Luau heap: `Meter`, `Charge`. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
+| `src/client_io.rs` | *serve*: time limits on a client that stops sending a body or taking a response. |
 | `src/color.rs` | `NO_COLOR`/TTY gate (`color_from_env`, `stderr_color`, `stdout_color`). |
 | `src/diagnostics.rs` | `render`: rustc-style error snippet + filtered traceback, `lur: <msg>` fallback. |
 | `src/docs.rs` | `render` for `lur docs` (embedded `docs/GUIDE.md`): pulldown-cmark → ANSI or plain text; `render_width` wraps table cells to a width from `terminal_width` (`COLUMNS` → `TIOCGWINSZ` → 80, no wrap when stdout is not a TTY), cell width via `unicode-width`. |
@@ -267,6 +268,12 @@ Pool { available: Mutex<Vec<Vm>>, permits: Semaphore }
 `Drop` *before* releasing the permit, so a woken waiter always finds a VM. Exclusive ownership
 per call is what makes restoring the globals safe; pool size caps concurrent handlers.
 
+A request waits for a permit for at most the per-event timeout (`checkout_within`, **503**),
+and its handler then gets the whole timeout. One budget for both was measured and rejected:
+the permit queue is first-in, first-out, so under sustained overload nearly every request got
+a VM with little time left and was cut off part-way through (1 success in 25 with one VM, a
+0.8 s handler, a 1 s timeout and a request every 0.4 s; 13 with separate limits).
+
 **Rationale.**
 
 - **`app.lua` top level runs once per pooled VM**, so it must be idempotent
@@ -283,13 +290,21 @@ Params are percent-decoded to raw bytes as `req.params`.
 
 ### Request lifecycle
 
+A connection that cannot be accepted is logged and retried after a pause, which shutdown
+interrupts; it never ends the accept loop. `--client-timeout` bounds a client that stalls:
+hyper's header-read timeout covers the whole request head, including the wait for it on an
+idle connection; [`collect_body`](src/client_io.rs) bounds each pause in the body (**408**);
+and `WriteLimited` fails a response write that stays blocked, which also cuts off a very slow
+reader (see its module docs). The stream's reads are not timed, because hyper keeps one
+pending while a handler runs.
+
 `handle` (hyper adapter) → `dispatch_async`:
 
 1. Body over `--max-body` → **413** before routing; the VM never sees it. `handle` reads the
    body through `http_body_util::Limited`, so reading stops at the cap instead of buffering
    an oversized (or chunked, length-less) body first.
 2. No route → **404**.
-3. `checkout()`, `build_req` (`method`, `path`, `params`, `query`/`query_all`, `headers`,
+3. `checkout_within()`, `build_req` (`method`, `path`, `params`, `query`/`query_all`, `headers`,
    `cookies`, `body`, streaming `read`, `json()`), then `call_handler` under the two-layer
    timeout.
 4. Returned table → `response_from`, still under that timeout (`status` default 200, must be 100–599; `headers`

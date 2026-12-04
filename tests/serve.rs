@@ -971,3 +971,25 @@ fn a_response_table_may_answer_through_its_metatable() {
     assert_eq!(resp.status, 201);
     assert_eq!(resp.body, b"b");
 }
+
+#[test]
+fn a_request_gives_up_when_no_vm_frees_within_its_limit() {
+    let s = serve_with_timeout(
+        "lur.serve.http('GET', '/', function() return { body = 'ran' } end)\n\
+         lur.serve.cron('0 0 0 1 1 *', function() lur.async.sleep(2500) end,\n\
+         \t{ name = 'hog', timeout = 10000 })",
+        500,
+    );
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.fire_cron("hog").expect("cron runs"));
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = std::time::Instant::now();
+
+        let response = s.dispatch("GET", "/", b"").expect("dispatches");
+
+        assert_eq!(response.status, 503);
+        let waited = asked.elapsed();
+        assert!(waited < Duration::from_millis(1500), "waited {waited:?}");
+    });
+}

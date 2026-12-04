@@ -22,6 +22,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,13 +30,15 @@ use std::time::{Duration, Instant};
 
 use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TRANSFER_ENCODING};
+use hyper::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TRANSFER_ENCODING,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response as HyperResponse};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -43,12 +46,13 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::capabilities::raise;
 use crate::capabilities::serve::{
     Abort, AbortSlot, PendingAbort, Registry, ServeCtx, abort_table, status_arg,
 };
+use crate::client_io::{BodyError, WriteLimited, collect_body};
 use crate::runtime::{Deadline, RunError, RuntimeConfig, build_lua, check_deadline};
 
 /// A loaded app: VM pool, route table, cron jobs, and the tokio runtime.
@@ -57,8 +61,11 @@ pub struct Server {
     router: Router,
     cron_jobs: Vec<CronJob>,
     rt: tokio::runtime::Runtime,
-    /// `None` leaves handlers unbounded.
+    /// Bounds a handler and, separately, a request's wait for a VM; `None` bounds
+    /// neither.
     per_event_timeout: Option<Duration>,
+    /// How long a client may make no progress; see [`crate::client_io`].
+    client_timeout: Option<Duration>,
     /// Request-body cap; a larger body gets a 413 before the handler runs.
     max_body: Option<usize>,
     /// Grace period for draining in-flight work on graceful shutdown.
@@ -152,6 +159,20 @@ impl Pool {
         let vm = checked.vm();
         retry_after_reclaim(&vm.lua, || vm.globals.restore())?;
         Ok(checked)
+    }
+
+    /// [`Self::checkout`], giving up once `limit` has passed: `Ok(None)` then.
+    async fn checkout_within(
+        &self,
+        limit: Option<Duration>,
+    ) -> mlua::Result<Option<CheckedOut<'_>>> {
+        let Some(limit) = limit else {
+            return self.checkout().await.map(Some);
+        };
+        match tokio::time::timeout(limit, self.checkout()).await {
+            Ok(checked) => checked.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -325,6 +346,7 @@ impl Server {
             cron_jobs,
             rt,
             per_event_timeout: config.per_event_timeout,
+            client_timeout: config.client_timeout,
             max_body: config.max_body,
             shutdown_grace: config.shutdown_grace,
             source: Arc::from(source),
@@ -400,7 +422,7 @@ impl Server {
             ));
         }
 
-        self.accept_until(&listener, &graceful, shutdown_rx).await?;
+        self.accept_until(&listener, &graceful, shutdown_rx).await;
 
         info!("shutting down, draining for up to {}ms", grace.as_millis());
         crons.close();
@@ -419,14 +441,11 @@ impl Server {
         listener: &TcpListener,
         graceful: &GracefulShutdown,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> std::io::Result<()> {
+    ) {
         loop {
             tokio::select! {
-                _ = shutdown.changed() => return Ok(()),
-                res = listener.accept() => {
-                    let (stream, _) = res?;
-                    self.spawn_connection(stream, graceful);
-                }
+                _ = shutdown.changed() => return,
+                stream = accept_next(listener) => self.spawn_connection(stream, graceful),
             }
         }
     }
@@ -436,16 +455,24 @@ impl Server {
         stream: tokio::net::TcpStream,
         graceful: &GracefulShutdown,
     ) {
-        let io = TokioIo::new(stream);
+        let io = TokioIo::new(WriteLimited::new(stream, self.client_timeout));
         let server = self.clone();
         let service = service_fn(move |req| {
             let server = server.clone();
             async move { server.handle(req).await }
         });
-        let conn = graceful.watch(http1::Builder::new().serve_connection(io, service));
+        let mut http = http1::Builder::new();
+        // The limit on the request head also covers the wait for it on an idle
+        // connection.
+        http.timer(TokioTimer::new())
+            .header_read_timeout(self.client_timeout);
+        let conn = graceful.watch(http.serve_connection(io, service));
         tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                warn!("connection error: {e}");
+            match conn.await {
+                Ok(()) => {}
+                // Ordinary for a connection a client keeps open and stops using.
+                Err(e) if e.is_timeout() => debug!("connection closed: {e}"),
+                Err(e) => log_connection_error(&e),
             }
         });
     }
@@ -455,7 +482,7 @@ impl Server {
         &self,
         req: Request<Incoming>,
     ) -> Result<HyperResponse<Full<Bytes>>, Infallible> {
-        let raw = match raw_request_from(req, self.max_body).await {
+        let raw = match raw_request_from(req, self.max_body, self.client_timeout).await {
             Ok(raw) => raw,
             Err(response) => return Ok(to_hyper(response)),
         };
@@ -497,7 +524,16 @@ impl Server {
             });
         };
 
-        let checked = self.pool.checkout().await.map_err(RunError::Script)?;
+        // The wait for a VM and the handler each get the limit: one budget for both would
+        // leave most requests of an overloaded server to be cut off part-way through.
+        let Some(checked) = self
+            .pool
+            .checkout_within(self.per_event_timeout)
+            .await
+            .map_err(RunError::Script)?
+        else {
+            return Ok(timeout_response());
+        };
         let vm = checked.vm();
         let handler = &vm.handlers[id];
         let req_table = retry_after_reclaim(&vm.lua, || build_req(&vm.lua, req, &params))
@@ -564,6 +600,7 @@ impl Server {
 async fn raw_request_from(
     req: Request<Incoming>,
     max_body: Option<usize>,
+    client_timeout: Option<Duration>,
 ) -> Result<RawRequest, Response> {
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
@@ -575,12 +612,13 @@ async fn raw_request_from(
         .collect();
     // `Limited` stops reading at the cap, so an oversized body is never buffered.
     let limit = max_body.unwrap_or(usize::MAX);
-    let body = match Limited::new(req.into_body(), limit).collect().await {
-        Ok(c) => c.to_bytes().to_vec(),
-        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+    let body = match collect_body(Limited::new(req.into_body(), limit), client_timeout).await {
+        Ok(body) => body,
+        Err(BodyError::Stalled) => return Err(stalled_body_response()),
+        Err(BodyError::Read(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
             return Err(oversize_response());
         }
-        Err(_) => Vec::new(),
+        Err(BodyError::Read(_)) => Vec::new(),
     };
     Ok(RawRequest {
         method,
@@ -882,6 +920,50 @@ async fn wait_for_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = intr.recv() => {}
+    }
+}
+
+/// How long to hold off accepting after the listener itself failed, so that a lasting
+/// shortage, of file descriptors for one, does not spin.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The next connection. A failed accept never stops the server: what ran short may come
+/// back.
+async fn accept_next(listener: &TcpListener) -> tokio::net::TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return stream,
+            Err(e) => recover_from_accept_error(&e).await,
+        }
+    }
+}
+
+/// hyper's own message leaves out the cause, such as a response write that ran out of
+/// time.
+fn log_connection_error(error: &hyper::Error) {
+    let cause = std::error::Error::source(error).map(|cause| format!(": {cause}"));
+    warn!("connection error: {error}{}", cause.unwrap_or_default());
+}
+
+async fn recover_from_accept_error(e: &io::Error) {
+    use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    // One client giving up before it was accepted says nothing about the next one.
+    if matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    ) {
+        return;
+    }
+    error!("cannot accept a connection: {e}");
+    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+}
+
+/// The rest of the body is not awaited, so the connection cannot be used again.
+fn stalled_body_response() -> Response {
+    Response {
+        status: 408,
+        headers: vec![(CONNECTION, HeaderValue::from_static("close"))],
+        body: b"Request Timeout".to_vec(),
     }
 }
 
