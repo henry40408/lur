@@ -16,8 +16,8 @@ use lur::capabilities::text::{DEFAULT_REPLACER_MAX_BYTES, ReplacerStore};
 use lur::config::{Config, Profile, expand_tilde};
 use lur::policy::Policy;
 use lur::runtime::{
-    DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SHUTDOWN_GRACE_MS, RunError,
-    Runtime, RuntimeConfig,
+    DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MEMORY_LIMIT_BYTES,
+    DEFAULT_SHUTDOWN_GRACE_MS, RunError, Runtime, RuntimeConfig,
 };
 use lur::serve::Server;
 use lur::units::{parse_duration, parse_size};
@@ -231,9 +231,16 @@ struct ServeCli {
     #[arg(long, value_name = "N", default_value_t = default_pool_size())]
     pool_size: usize,
 
-    /// Per-request time limit (e.g. `5s`); a timed-out request gets a 503.
+    /// Time limit (e.g. `5s`) on a request's wait for a free VM, and again on its
+    /// handler; exceeding either gets a 503.
     #[arg(long, value_name = "DUR", value_parser = parse_duration)]
     timeout: Option<Duration>,
+
+    /// Disconnect a client that takes this long to send a request head (which includes
+    /// leaving a connection idle), pauses this long in a request body, or leaves a
+    /// response write blocked this long, as a very slow reader does (`0` waits for ever).
+    #[arg(long = "client-timeout", value_name = "DUR", default_value = "30s", value_parser = parse_duration)]
+    client_timeout: Duration,
 
     /// Max request-body size (e.g. `2m`); a larger request gets a 413.
     #[arg(long = "max-body", value_name = "SIZE", value_parser = parse_size)]
@@ -376,6 +383,7 @@ fn build_config(flags: &CommonFlags, args: Vec<String>) -> Result<RuntimeConfig,
         db_path: flags.db.clone(),
         pool_size: 1,
         per_event_timeout: None,
+        client_timeout: Some(Duration::from_millis(DEFAULT_CLIENT_TIMEOUT_MS)),
         state: Arc::new(lur::capabilities::state::StateStore::with_limits(
             lur::capabilities::state::Limits {
                 max_entries: flags.state_max_entries,
@@ -450,6 +458,7 @@ fn run_serve(cli: ServeCli) -> ExitCode {
     };
     config.pool_size = cli.pool_size;
     config.per_event_timeout = cli.timeout;
+    config.client_timeout = (!cli.client_timeout.is_zero()).then_some(cli.client_timeout);
     config.max_body = cli.max_body;
     config.shutdown_grace = cli.shutdown_grace;
     config.chunk_name = Some(cli.app.display().to_string());
