@@ -152,6 +152,24 @@ fn serve_dispatch_global_loop(c: &mut Criterion) {
     });
 }
 
+/// `lur.html.sanitize` on an article-sized page and on one of about a megabyte.
+fn html_sanitize(c: &mut Criterion) {
+    for (name, items) in [("article", 100), ("large_page", 8000)] {
+        let rt = Runtime::new().expect("runtime builds");
+        rt.run(&format!(
+            r#"page = string.rep('<div class="item"><h2><a href="/p/1" title="t">Title</a></h2>'
+               .. '<p>Some <b>bold</b> and <i>other</i> text &amp; more.</p></div>', {items})"#
+        ))
+        .unwrap();
+        c.bench_function(&format!("html_sanitize_{name}"), |b| {
+            b.iter(|| {
+                rt.run(black_box("return #lur.html.sanitize(page)"))
+                    .unwrap();
+            });
+        });
+    }
+}
+
 criterion_group!(
     benches,
     vm_cold_start,
@@ -165,6 +183,7 @@ criterion_group!(
     coroutine_wrap_generator,
     coroutine_resume_loop,
     serve_dispatch_by_globals,
-    serve_dispatch_global_loop
+    serve_dispatch_global_loop,
+    html_sanitize
 );
 criterion_main!(benches);

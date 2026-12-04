@@ -1,7 +1,8 @@
 //! The cap on memory that native code holds for a VM outside the Luau heap,
 //! where Luau's own cap does not see it: parsed HTML and XML documents, the
-//! markup written from them, and the copies `lur.json.encode`, `lur.feed` and
-//! `lur.async` make of a script's tables.
+//! markup written from them, the tree `lur.html.sanitize` works on, and the
+//! copies `lur.json.encode`, `lur.feed` and `lur.async` make of a script's
+//! tables.
 //!
 //! ## Design notes
 //!
