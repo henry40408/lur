@@ -14,7 +14,13 @@ yanked = "deny"
 # Since cargo-deny 0.22 the default covers only direct dependencies; fail on any
 # unmaintained crate in the graph.
 unmaintained = "all"
-ignore = []
+ignore = [
+    # pin-project-lite 0.2.17 was yanked for accepting some `pin_project!` input it
+    # should reject. We reach it only transitively. The fix, 0.2.19 (published
+    # 2026-12-02 16:29 UTC), is inside our 7-day dependency cooldown; drop this once
+    # the cooldown clears. Tracked in issue #281.
+    "pin-project-lite@0.2.17",
+]
 
 [licenses]
 version = 2
