@@ -11,4 +11,5 @@ pub mod docs;
 pub mod policy;
 pub mod runtime;
 pub mod serve;
+pub mod stdin;
 pub mod units;
