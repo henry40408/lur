@@ -1,12 +1,14 @@
 //! `lur.stdin` / `lur.stdout` — raw-byte data channels. The script can't
-//! pick a file or fd, so these are safe under `strict`.
+//! pick a file or fd, so these are safe under `strict`. Reads end at the run's
+//! deadline ([`crate::stdin`]).
 
 use std::io::{BufRead, Read, Write};
 
 use mlua::{Error, Function, Lua, Table, Value};
 
 use crate::capabilities::argcheck;
-use crate::runtime::RunError;
+use crate::runtime::{RunError, current_deadline};
+use crate::stdin;
 
 pub fn install(lua: &Lua, lur: &Table) -> Result<(), RunError> {
     install_stdin(lua, lur)?;
@@ -34,16 +36,16 @@ fn stdin_read_fn(lua: &Lua) -> mlua::Result<Function> {
                 expected: "number",
             },
         )?;
-        let stdin = std::io::stdin();
+        let deadline = current_deadline(lua);
         let Some(n) = n else {
             let mut buf = Vec::new();
-            stdin
-                .lock()
+            stdin::lock(deadline)
                 .read_to_end(&mut buf)
                 .map_err(|e| Error::runtime(e.to_string()))?;
             return Ok(Value::String(lua.create_string(&buf)?));
         };
-        let buf = read_up_to(&mut stdin.lock(), n).map_err(|e| Error::runtime(e.to_string()))?;
+        let buf = read_up_to(&mut *stdin::lock(deadline), n)
+            .map_err(|e| Error::runtime(e.to_string()))?;
         if buf.is_empty() && n > 0 {
             return Ok(Value::Nil);
         }
@@ -59,8 +61,7 @@ fn stdin_lines_fn(lua: &Lua) -> mlua::Result<Function> {
 /// The next line of stdin without its line ending, nil at EOF.
 fn read_stdin_line(lua: &Lua) -> mlua::Result<Value> {
     let mut buf = Vec::new();
-    let n = std::io::stdin()
-        .lock()
+    let n = stdin::lock(current_deadline(lua))
         .read_until(b'\n', &mut buf)
         .map_err(|e| Error::runtime(e.to_string()))?;
     if n == 0 {

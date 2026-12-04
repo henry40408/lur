@@ -411,6 +411,10 @@ lur.log.error("oops")
 | `lur.stdin.read(n)` | up to `n` bytes (`nil` at EOF) |
 | `lur.stdin.lines()` | iterates newline-stripped lines |
 
+With `--timeout`, a read still waiting for input at the limit raises, and a script run that
+is blocked writing output nothing reads is ended with exit status `124` within about two
+seconds of the limit.
+
 ```lua
 lur.stdout.write("data\n")
 lur.stdout.flush()
