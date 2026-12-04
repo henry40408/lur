@@ -355,3 +355,39 @@ fn serve_writes_handler_response_headers() {
     assert!(bad.starts_with("HTTP/1.1 500"), "{bad:?}");
     assert!(!bad.contains("X-Injected"), "{bad:?}");
 }
+
+#[test]
+fn serve_keeps_answering_when_its_log_output_is_a_closed_pipe() {
+    // `lur serve app.lua 2>&1 | head`, after `head` has gone. A failed log write must not
+    // take the process (or the request that logged) down with it.
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.lua");
+    std::fs::write(
+        &app,
+        "lur.serve.http('GET', '/', function() error('boom') end)",
+    )
+    .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("lur"))
+        .arg("serve")
+        .arg("--bind")
+        .arg(&addr)
+        .arg(&app)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn lur serve");
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    let _reaper = Reaper(child);
+
+    let response = round_trip(
+        &addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert!(
+        response.starts_with("HTTP/1.1 500"),
+        "status line: {response:?}"
+    );
+}

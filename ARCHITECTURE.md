@@ -37,7 +37,7 @@ One binary, two modes, one shared core:
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. |
+| `src/main.rs` | CLI, config/policy resolution, mode dispatch, exit codes. Not in the library. Writes with `report!`, never `eprintln!`/`print!`, which panic on a closed pipe. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
 | `src/color.rs` | `NO_COLOR`/TTY gate (`color_from_env`, `stderr_color`, `stdout_color`). |
@@ -56,6 +56,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
 | `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. These two modules hold all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
 ## Shared core: `build_lua`
 

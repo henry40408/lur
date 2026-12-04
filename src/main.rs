@@ -1,3 +1,5 @@
+use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,6 +24,14 @@ use tracing_subscriber::{
     layer::SubscriberExt, util::SubscriberInitExt,
 };
 
+/// Writes one line to stderr. Unlike `eprintln!`, a closed stderr (`lur … 2>&1 | true`)
+/// is ignored instead of turning the failure being reported into a panic.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 /// Log output format for `lur serve`.
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 enum LogFormat {
@@ -35,7 +45,28 @@ enum LogFormat {
 /// Used when `RUST_LOG` is unset or unparsable.
 const DEFAULT_FILTER: &str = "error,lur=info";
 
-/// Server mode only; one-shot reports errors with plain `eprintln!`.
+/// Log output where a closed pipe is not an error. The log layer reports a failed write with
+/// `eprintln!`, which panics when stderr is a closed pipe too (`lur serve app.lua 2>&1 | head`).
+/// Nobody is left to read the line, so dropping it is right; any other write error still surfaces.
+struct IgnoreBrokenPipe<W>(W);
+
+impl<W: std::io::Write> std::io::Write for IgnoreBrokenPipe<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.write(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(buf.len()),
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.flush() {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        }
+    }
+}
+
+/// Server mode only; one-shot reports errors with `report!`.
 fn init_tracing(format: LogFormat) {
     // `Targets` over `EnvFilter`: same `RUST_LOG` syntax without the regex
     // engine, whose span/field filtering nothing here needs. An unparsable
@@ -58,6 +89,7 @@ fn init_tracing(format: LogFormat) {
     let layer = tracing_subscriber::fmt::layer()
         .with_span_events(span_events)
         .with_ansi(use_ansi)
+        .with_writer(|| IgnoreBrokenPipe(std::io::stdout()))
         .log_internal_errors(true);
     let layer = match format {
         LogFormat::Full => layer.with_filter(filter).boxed(),
@@ -361,24 +393,39 @@ fn build_config(flags: &CommonFlags, args: Vec<String>) -> Result<RuntimeConfig,
 
 fn main() -> ExitCode {
     // Subcommands are peeked manually so `lur script.lua [args]` stays untouched.
-    let argv: Vec<String> = std::env::args().collect();
-    if argv.get(1).map(String::as_str) == Some("serve") {
+    // `args_os`: a path that is not UTF-8 is clap's to report, not a panic here.
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let subcommand = argv.get(1).map(OsString::as_os_str);
+    if subcommand == Some(OsStr::new("serve")) {
         let serve_argv = std::iter::once(argv[0].clone()).chain(argv.iter().skip(2).cloned());
         return run_serve(ServeCli::parse_from(serve_argv));
     }
-    if argv.get(1).map(String::as_str) == Some("docs") {
-        const GUIDE: &str = include_str!("../docs/GUIDE.md");
-        print!(
-            "{}",
-            lur::docs::render_width(
-                GUIDE,
-                lur::color::stdout_color(),
-                lur::docs::terminal_width()
-            )
-        );
-        return ExitCode::SUCCESS;
+    if subcommand == Some(OsStr::new("docs")) {
+        return print_docs();
     }
     run_one_shot(Cli::parse())
+}
+
+fn print_docs() -> ExitCode {
+    const GUIDE: &str = include_str!("../docs/GUIDE.md");
+    let guide = lur::docs::render_width(
+        GUIDE,
+        lur::color::stdout_color(),
+        lur::docs::terminal_width(),
+    );
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(guide.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader went away (`lur docs | head`): nobody is left to tell.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::FAILURE,
+        Err(e) => {
+            report!("lur: cannot write the guide: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_serve(cli: ServeCli) -> ExitCode {
@@ -387,7 +434,7 @@ fn run_serve(cli: ServeCli) -> ExitCode {
     let source = match std::fs::read_to_string(&cli.app) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("lur: cannot read {}: {e}", cli.app.display());
+            report!("lur: cannot read {}: {e}", cli.app.display());
             return ExitCode::from(2);
         }
     };
@@ -395,7 +442,7 @@ fn run_serve(cli: ServeCli) -> ExitCode {
     let mut config = match build_config(&cli.common, Vec::new()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             return ExitCode::from(2);
         }
     };
@@ -408,7 +455,7 @@ fn run_serve(cli: ServeCli) -> ExitCode {
     let server = match Server::load(&source, config) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -416,7 +463,7 @@ fn run_serve(cli: ServeCli) -> ExitCode {
     match server.run(cli.bind) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("lur: server error: {e}");
+            report!("lur: server error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -426,7 +473,7 @@ fn run_one_shot(cli: Cli) -> ExitCode {
     let source = match std::fs::read_to_string(&cli.script) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("lur: cannot read {}: {e}", cli.script.display());
+            report!("lur: cannot read {}: {e}", cli.script.display());
             return ExitCode::from(2);
         }
     };
@@ -434,7 +481,7 @@ fn run_one_shot(cli: Cli) -> ExitCode {
     let mut config = match build_config(&cli.common, cli.script_args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             return ExitCode::from(2);
         }
     };
@@ -442,7 +489,7 @@ fn run_one_shot(cli: Cli) -> ExitCode {
     let rt = match Runtime::with_config(config) {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -459,26 +506,26 @@ fn one_shot_exit_code(outcome: Result<i32, RunError>, source: &str, chunk: &str)
         )]
         Ok(code) => ExitCode::from(code as u8),
         Err(RunError::Timeout) => {
-            eprintln!("lur: script exceeded its time limit");
+            report!("lur: script exceeded its time limit");
             ExitCode::from(124)
         }
         Err(RunError::OutOfMemory) => {
-            eprintln!("lur: script exceeded its memory limit");
+            report!("lur: script exceeded its memory limit");
             ExitCode::from(137)
         }
         Err(RunError::Script(e)) => {
-            eprintln!(
+            report!(
                 "{}",
                 lur::diagnostics::render(source, chunk, &e.to_string(), lur::color::stderr_color())
             );
             ExitCode::FAILURE
         }
         Err(RunError::Init(e)) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             ExitCode::FAILURE
         }
         Err(RunError::AsyncRuntime(e)) => {
-            eprintln!("lur: {e}");
+            report!("lur: {e}");
             ExitCode::FAILURE
         }
     }

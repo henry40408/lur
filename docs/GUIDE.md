@@ -593,7 +593,7 @@ could never mean what it says, such as `http://example.com` or `*.example.com`, 
 
 | `opts` | Type | Meaning |
 | --- | --- | --- |
-| `headers` | table | request headers |
+| `headers` | table | request headers (at most 1000) |
 | `query` | table | query parameters |
 | `body` / `json` / `form` | one of | raw body, JSON-encoded value, or a flat table of string/number/boolean values (url-encoded with sorted keys, so the body is deterministic; nested tables and functions raise; `Content-Type` is set only when `headers` has none) |
 | `timeout` | ms | per-request timeout; no default of its own (the global `--timeout` still applies) |
@@ -698,7 +698,8 @@ types are native to the backend.
 | `query(sql, ...params)` | rows (tables keyed by column) | |
 | `tx(fn, opts?)` | | runs `fn(tx)` on a pinned connection, committing on return and rolling back on error |
 
-- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding.
+- Placeholders: `?` on SQLite, `$1, $2, …` on Postgres. JSON-encode tables before binding. SQLite also
+  binds `$1, $2, …` by position, but `$0` is an error, and so is a NUL byte in the SQL text.
 - Use `tx` for transactions: `BEGIN`, `COMMIT` and `ROLLBACK` are refused. `SAVEPOINT`
   works inside it.
 - On SQLite, temporary tables and `PRAGMA` settings held by the connection last for one call,

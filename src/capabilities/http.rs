@@ -628,12 +628,21 @@ fn apply_headers(
     let Some(headers) = opts.get::<Option<Table>>("headers")? else {
         return Ok(req);
     };
-    for pair in headers.pairs::<String, mlua::LuaString>() {
+    for (count, pair) in headers.pairs::<String, mlua::LuaString>().enumerate() {
+        if count >= MAX_REQUEST_HEADERS {
+            return Err(Error::runtime(format!(
+                "lur.http: too many request headers (at most {MAX_REQUEST_HEADERS})"
+            )));
+        }
         let (k, v) = pair?;
         req = req.header(k.as_str(), v.as_bytes().as_ref());
     }
     Ok(req)
 }
+
+/// The `http` crate's header map panics when it overflows, at about 24 000
+/// entries; no server accepts anywhere near this many.
+const MAX_REQUEST_HEADERS: usize = 1_000;
 
 fn apply_query(
     req: reqwest::RequestBuilder,

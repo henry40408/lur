@@ -55,6 +55,19 @@ fn http_get_returns_status_and_body() {
     .expect("GET works");
 }
 
+/// The `http` crate's header map panics when it overflows (about 24 000 entries).
+#[test]
+fn http_refuses_an_absurd_number_of_request_headers() {
+    let rt = runtime_with(loopback_policy());
+    rt.run(
+        "local headers = {}\n\
+         for i = 1, 30000 do headers['x-h' .. i] = 'v' end\n\
+         local ok, err = pcall(lur.http.get, 'http://127.0.0.1:9/', { headers = headers })\n\
+         assert(not ok and tostring(err):find('too many request headers', 1, true), tostring(err))",
+    )
+    .expect("the headers are refused with an error, not a panic");
+}
+
 #[test]
 fn http_post_sends_body_and_echoes() {
     let srv = echo();
