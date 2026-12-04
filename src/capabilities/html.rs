@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ego_tree::NodeId;
 use html5ever::serialize::TraversalScope;
@@ -44,6 +44,7 @@ use crate::runtime::RunError;
 use query::Query;
 
 mod interrupt;
+mod nesting;
 mod query;
 mod sanitize;
 mod sink;
@@ -148,6 +149,7 @@ struct Source {
     text: Box<str>,
     charges: TreeCharges,
     _text_charge: Charge,
+    depth: OnceLock<usize>,
 }
 
 impl Source {
@@ -159,6 +161,7 @@ impl Source {
             text: text.into_boxed_str(),
             charges: TreeCharges::of(lua),
             _text_charge: meter.into_charge(),
+            depth: OnceLock::new(),
         }))
     }
 
@@ -173,6 +176,11 @@ impl Source {
         // documents, and with them their entries.
         let (html, charge) = interrupt::parse_document(lua, &self.text)?;
         Ok(self.keep(html, charge))
+    }
+
+    /// How deeply the elements of `html`, a tree of this source, nest. Counted once.
+    fn depth(&self, html: &Html) -> usize {
+        *self.depth.get_or_init(|| nesting::element_depth(html))
     }
 
     fn keep(&self, html: Html, charge: Charge) -> Rc<Html> {
@@ -240,6 +248,7 @@ impl Node {
         let query = Query::parse(css)?;
         let limit = if first_only { 1 } else { usize::MAX };
         self.with_element(lua, |html, el| {
+            nesting::check(&query, || self.source.depth(html))?;
             query
                 .matches_in(lua, html, el)
                 .take(limit)

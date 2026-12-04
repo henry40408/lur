@@ -418,6 +418,9 @@ Nodes (the doc and its elements) share these methods; call them with `:`.
 | `parent()` | node or `nil` | `nil` for the document and the root element |
 | `children()` | array | elements only |
 
+A selector using `:has` raises on a document whose elements, `<html>` and `<body>`
+included, nest more than 1024 deep.
+
 `lur.html.sanitize(html, opts?) → string` strips scripts, styles, event handlers and unsafe
 URLs with `ammonia`'s allowlist.
 
