@@ -1,8 +1,12 @@
-//! `coroutine.resume`/`coroutine.wrap` are replaced (to track resume depth
-//! for `lur.state.fetch` single-flight); scripts must not be able to tell.
+//! `coroutine.resume`/`wrap`/`running` are replaced (to track resume depth
+//! for `lur.state.fetch` single-flight and to refuse what cannot run); scripts must not be
+//! able to tell, bar those refusals.
 //! Each snippet runs on lur and on a plain sandboxed Luau VM, both as an
 //! async chunk named `@script` (lur's top level is a coroutine too), and must
 //! produce the same `out`.
+//!
+//! The last tests are about what the builtins cannot do: a coroutine that waits for
+//! a lur call, which nothing resumes when the call is done.
 
 use lur::runtime::Runtime;
 
@@ -108,6 +112,18 @@ fn debug_info_on_another_coroutine_matches() {
 }
 
 #[test]
+fn running_matches() {
+    same(&format!(
+        "{SHOW}\n\
+         local inside = coroutine.wrap(function()\n\
+           local co = coroutine.running()\n\
+           return type(co), coroutine.status(co), select('#', coroutine.running())\n\
+         end)\n\
+         local out = show(type(coroutine.running()), select('#', coroutine.running()), inside())"
+    ));
+}
+
+#[test]
 fn resume_results_and_states_match() {
     same(&format!(
         "{SHOW}\n\
@@ -194,11 +210,136 @@ fn tracebacks_and_debug_info_match() {
     ));
 }
 
+/// Run `script` on lur, which asserts what it needs.
+fn run(script: &str) {
+    Runtime::new()
+        .expect("runtime builds")
+        .run(script)
+        .unwrap_or_else(|e| panic!("{script}\n{e}"));
+}
+
+/// Lua for the checks on a coroutine that waits for a lur call.
+const REFUSED: &str = "\
+    local WAITS = 'cannot run inside a coroutine'\n\
+    local function waits() lur.async.sleep(10) return 'done' end\n\
+    local function refused(why) return type(why) == 'string' and string.find(why, WAITS, 1, true) ~= nil end\n";
+
+#[test]
+fn a_lur_call_that_waits_inside_a_coroutine_is_refused() {
+    run(&format!(
+        "{REFUSED}\
+         local co = coroutine.create(waits)\n\
+         local ok, why = coroutine.resume(co)\n\
+         assert(not ok and refused(why), tostring(why))\n\
+         assert(coroutine.status(co) == 'dead', 'the coroutine is cancelled, not parked')\n\
+         assert(select(2, coroutine.resume(co)) == 'cannot resume dead coroutine')\n\
+         local ok2, why2 = pcall(coroutine.wrap(waits))\n\
+         assert(not ok2 and refused(why2), tostring(why2))\n\
+         local ok3, why3 = pcall(function() coroutine.wrap(waits)() end)\n\
+         assert(not ok3 and refused(why3) and string.find(why3, ':%d+: '), tostring(why3))"
+    ));
+}
+
+#[test]
+fn a_wait_below_a_call_or_a_nested_coroutine_is_refused_too() {
+    run(&format!(
+        "{REFUSED}\
+         local caught\n\
+         local ok, why0 = coroutine.resume(coroutine.create(function() caught = {{ pcall(waits) }} end))\n\
+         assert(not ok and refused(why0) and caught == nil, 'a pcall below cannot catch it: the coroutine is cancelled')\n\
+         local inner = coroutine.wrap(function() coroutine.wrap(waits)() end)\n\
+         local ok2, why = pcall(inner)\n\
+         assert(not ok2 and refused(why), tostring(why))\n\
+         local outer = coroutine.create(function() return coroutine.resume(coroutine.create(waits)) end)\n\
+         local ok3, ok4, why4 = coroutine.resume(outer)\n\
+         assert(ok3 and not ok4 and refused(why4), tostring(why4))"
+    ));
+}
+
+#[test]
+fn the_script_keeps_working_after_a_refused_call() {
+    run(&format!(
+        "{REFUSED}\
+         for _ = 1, 3 do\n\
+           assert(not coroutine.resume(coroutine.create(waits)))\n\
+           lur.async.sleep(1)\n\
+           local r = lur.async.all({{ function() lur.async.sleep(1) return 'task' end }})\n\
+           assert(r[1] == 'task')\n\
+         end\n\
+         local gen = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i) end end)\n\
+         assert(gen() == 1 and gen() == 2 and gen() == 3, 'a plain generator still works')"
+    ));
+}
+
+#[test]
+fn a_fetch_loader_that_waits_inside_a_coroutine_is_refused_and_frees_its_key() {
+    run(&format!(
+        "{REFUSED}\
+         local opts = {{ ttl_ms = 60000 }}\n\
+         local ok, why = pcall(coroutine.wrap(function()\n\
+           return lur.state.fetch('k', opts, waits)\n\
+         end))\n\
+         assert(not ok and refused(why), tostring(why))\n\
+         local v, status = lur.state.fetch('k', opts, function() return 'later' end)\n\
+         assert(v == 'later' and status == 'miss', 'the key runs its loader again: ' .. tostring(v))\n\
+         local ok2, v2 = coroutine.resume(coroutine.create(function()\n\
+           return lur.state.fetch('k2', opts, function() return 7 end)\n\
+         end))\n\
+         assert(ok2 and v2 == 7, 'a loader that does not wait still works in a coroutine')"
+    ));
+}
+
+#[test]
+fn a_fetch_that_waits_for_another_loader_inside_a_coroutine_is_refused() {
+    run(&format!(
+        "{REFUSED}\
+         local opts = {{ ttl_ms = 60000 }}\n\
+         local results = lur.async.all({{\n\
+           function()\n\
+             return (lur.state.fetch('shared', opts, function() lur.async.sleep(100) return 'loaded' end))\n\
+           end,\n\
+           function()\n\
+             lur.async.sleep(20)\n\
+             local ok, why = pcall(coroutine.wrap(function()\n\
+               return lur.state.fetch('shared', opts, function() return 'mine' end)\n\
+             end))\n\
+             assert(not ok and refused(why), tostring(why))\n\
+             return 'checked'\n\
+           end,\n\
+         }})\n\
+         assert(results[1] == 'loaded' and results[2] == 'checked', 'the loader was not disturbed')\n\
+         local v, status = lur.state.fetch('shared', opts, function() return 'again' end)\n\
+         assert(v == 'loaded' and status == 'hit', 'the loader stored its value: ' .. tostring(v))"
+    ));
+}
+
+#[test]
+fn a_coroutine_of_a_task_cannot_be_resumed_or_closed_by_a_sibling() {
+    run("local co\n\
+         local results = lur.async.all({\n\
+           function()\n\
+             co = coroutine.running()\n\
+             lur.async.sleep(100)\n\
+             return 'woke'\n\
+           end,\n\
+           function()\n\
+             lur.async.sleep(10)\n\
+             assert(coroutine.status(co) == 'suspended')\n\
+             local ok, why = coroutine.resume(co)\n\
+             assert(not ok and why == 'cannot resume a coroutine that is waiting for a lur call', tostring(why))\n\
+             local closed, why2 = pcall(coroutine.close, co)\n\
+             assert(not closed and string.find(why2, 'cannot close a coroutine that is waiting for a lur call', 1, true), tostring(why2))\n\
+             return 'checked'\n\
+           end,\n\
+         })\n\
+         assert(results[1] == 'woke' and results[2] == 'checked', 'the parked task was not disturbed')");
+}
+
 #[test]
 fn the_coroutine_library_stays_read_only() {
     same(
         "local log = {}\n\
-         for _, k in ipairs({ 'resume', 'wrap', 'create' }) do\n\
+         for _, k in ipairs({ 'resume', 'wrap', 'running', 'create' }) do\n\
            local ok, e = pcall(function() coroutine[k] = print end)\n\
            table.insert(log, tostring(ok) .. ' ' .. tostring(e))\n\
          end\n\

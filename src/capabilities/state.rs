@@ -34,7 +34,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -220,13 +220,17 @@ pub(crate) struct VmLeads {
     /// Lua-level resumes running on this VM now. Only the VM's own thread
     /// touches it, one run at a time: atomic only so `VmLeads` is `Sync`.
     depth: AtomicU32,
+    /// Whether the script has called `coroutine.running()` from a coroutine: the only way
+    /// it can hold a `lur.async` task's thread. Set once and kept; until then `resume`
+    /// need not look for a parked task (see [`resume`]).
+    asked_for_thread: AtomicBool,
     /// Last time a waiter on this VM's own leader collected garbage (see
     /// [`wait_same_vm`]).
     last_gc: Mutex<Option<Instant>>,
 }
 
 /// The VM's [`VmLeads`] and store: in `lua` app data for [`end_run`], and
-/// owned by the `coroutine.resume`/`wrap` replacements ([`resume`]).
+/// owned by the `coroutine.resume`/`wrap`/`running` replacements ([`resume`]).
 pub(crate) struct VmFlights {
     store: Arc<StateStore>,
     leads: Arc<VmLeads>,

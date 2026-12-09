@@ -22,6 +22,13 @@
 //! reports the memory error. Accepting it would mean lifting the cap to grow
 //! that stack.
 //!
+//! [`close`] has a second duty. A `lur.async` task that waits for a host call is a
+//! coroutine parked inside mlua's wrapper function; closing it from a sibling task
+//! would reset it under the poller that still owns it, so the next poll fails the run
+//! with "coroutine is non-resumable". [`awaits_host_call`] finds such a coroutine by
+//! its wrapper frame, and `close` refuses it with an error. The resume replacement in
+//! `capabilities/state/resume.rs` uses the same check.
+//!
 //! Safety: these are Lua C functions, so a Lua error raised in them unwinds their
 //! frames: no frame here holds a value with a destructor where one can be raised
 //! ([`close`] holds one only while the cap is lifted, when nothing raises).
@@ -31,6 +38,8 @@
 use std::ffi::{CStr, c_int};
 
 use mlua::{Function, Lua, Table, ffi};
+
+use crate::runtime::ASYNC_POLL_SOURCE;
 
 use crate::async_call;
 
@@ -72,10 +81,36 @@ unsafe fn original(l: *mut ffi::lua_State) -> ffi::lua_CFunction {
     unsafe { ffi::lua_tocfunction(l, ffi::lua_upvalueindex(1)).unwrap_unchecked() }
 }
 
+/// Whether `co` is parked on a host call: it yielded from mlua's async wrapper
+/// ([`ASYNC_POLL_SOURCE`], the chunk name of the Lua function mlua wraps every async
+/// host function in; no script can have it, as `lur` names them and `load` is removed)
+/// and waits for the poll loop that runs it to wake it. Only a coroutine mlua runs (the
+/// script, a `lur.async` task) can be left so; a coroutine the script made is
+/// cancelled when it yields so (`state/resume.rs`). Level 0 of a yielded coroutine
+/// is `yield` itself; the wrapper is the level above, as mlua finds it.
+pub(crate) unsafe fn awaits_host_call(co: *mut ffi::lua_State) -> bool {
+    unsafe {
+        if ffi::lua_status(co) != ffi::LUA_YIELD {
+            return false;
+        }
+        let mut frame = std::mem::zeroed::<ffi::lua_Debug>();
+        ffi::lua_getinfo(co, 1, c"s".as_ptr(), &raw mut frame) != 0
+            && !frame.source.is_null()
+            && CStr::from_ptr(frame.source).to_bytes() == ASYNC_POLL_SOURCE.as_bytes()
+    }
+}
+
 /// `coroutine.close(co)`.
 unsafe extern "C-unwind" fn close(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         let builtin = original(l);
+        let co = ffi::lua_tothread(l, 1);
+        if !co.is_null() && awaits_host_call(co) {
+            ffi::luaL_error(
+                l,
+                c"cannot close a coroutine that is waiting for a lur call".as_ptr(),
+            );
+        }
         if !will_reset(l) {
             return builtin(l);
         }
