@@ -6,21 +6,17 @@
 //!   deliberate.
 
 use mlua::{Error, Function, Lua, MultiValue, Table, Value, Variadic};
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use crate::async_call;
-use crate::capabilities::storage::{ForeignKeys, Shared};
+pub use crate::capabilities::storage::MemoryDb;
+use crate::capabilities::storage::{ForeignKeys, Shared, StorageConfig};
 use crate::capabilities::validate::opts_of;
 use crate::runtime::RunError;
 
 /// Install `lur.db`. Returns the shared backend handle so `kv::install` reuses it.
-pub(crate) fn install(
-    lua: &Lua,
-    lur: &Table,
-    db_path: Option<PathBuf>,
-) -> Result<Shared, RunError> {
-    let shared = Shared::new(db_path);
+pub(crate) fn install(lua: &Lua, lur: &Table, storage: StorageConfig) -> Result<Shared, RunError> {
+    let shared = Shared::new(storage);
     let db = lua.create_table()?;
 
     {

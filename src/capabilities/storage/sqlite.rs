@@ -1,6 +1,6 @@
 //! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry. What
 //! script SQL is refused lives in `lockdown`, the transactions `lur` runs in `transaction`,
-//! stopping the statements of dropped calls in `cancel`.
+//! stopping the statements of dropped calls in `cancel`, the in-memory database in `memory`.
 //!
 //! ## Design notes
 //!
@@ -13,12 +13,14 @@
 
 mod cancel;
 mod lockdown;
+mod memory;
 mod session;
 mod sqlx_defects;
 mod transaction;
 
 use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
 use mlua::{Error, Function, Lua, Table, Value};
 use sqlx::sqlite::{
@@ -30,6 +32,8 @@ use sqlx::{Column, Row, TypeInfo, ValueRef};
 use super::{ForeignKeys, PurgeClock, Ttl, expiry_at, incr_result, now_ms};
 use crate::async_call;
 use crate::capabilities::null;
+pub use memory::MemoryDb;
+pub(crate) use memory::{Spelling, spelling};
 use transaction::PinnedTransaction;
 
 /// A dynamically-bound `SQLite` query.
@@ -37,6 +41,9 @@ pub(crate) type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments
 
 /// Retries on write-lock contention, on top of the first try.
 const MAX_BUSY_RETRIES: u32 = 4;
+
+/// How long a connection waits for a lock before it reports `database is locked`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `SQLITE_BUSY`/`SQLITE_LOCKED` (codes 5/6); extended variants match by message.
 fn is_busy(e: &sqlx::Error) -> bool {
@@ -114,19 +121,26 @@ where
         .map_err(|e| Error::runtime(format!("lur.db: decoding column {i}: {e}")))
 }
 
-/// Open the WAL-mode pool and ensure the internal `lur_kv` table.
+/// Open the WAL-mode pool of a database file.
+pub(crate) async fn open_pool(path: &Path) -> sqlx::Result<SqlitePool> {
+    open_pool_with(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal),
+    )
+    .await
+}
+
+/// Open the pool for `opts` and ensure the internal `lur_kv` table.
 ///
 /// Both layers are needed: `busy_timeout` (5 s) waits out ordinary write-lock
 /// contention; `retry_busy` covers locks `SQLite` fails fast on (the WAL-mode
 /// switch on a fresh connection, lock upgrades). Don't lower `busy_timeout`:
 /// `retry_busy` sleeps < 75 ms in total, so 200 ms surfaced `database is
 /// locked` under load.
-pub(crate) async fn open_pool(path: &Path) -> sqlx::Result<SqlitePool> {
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .journal_mode(SqliteJournalMode::Wal);
+async fn open_pool_with(opts: SqliteConnectOptions) -> sqlx::Result<SqlitePool> {
+    let opts = opts.busy_timeout(BUSY_TIMEOUT);
     let pool = retry_busy(|| {
         let opts = opts.clone();
         async move { restricted_pool_options().connect_with(opts).await }
@@ -267,10 +281,26 @@ impl SqliteBackend {
         let pool = open_pool(path)
             .await
             .map_err(|e| Error::runtime(format!("lur.db: opening {}: {e}", path.display())))?;
-        Ok(Self {
+        Ok(Self::with_pool(pool))
+    }
+
+    /// Open `memory`; if it is new, limit it to `limit` bytes (see [`MemoryDb::connect_options`]).
+    pub(crate) async fn open_memory(memory: &MemoryDb, limit: usize) -> mlua::Result<Self> {
+        let opening_failed =
+            |e: sqlx::Error| Error::runtime(format!("lur.db: opening the in-memory database: {e}"));
+        let options = memory
+            .connect_options(limit)
+            .await
+            .map_err(opening_failed)?;
+        let pool = open_pool_with(options).await.map_err(opening_failed)?;
+        Ok(Self::with_pool(pool))
+    }
+
+    fn with_pool(pool: SqlitePool) -> Self {
+        Self {
             pool,
             purge: PurgeClock::started(now_ms()),
-        })
+        }
     }
 
     pub(crate) async fn exec(

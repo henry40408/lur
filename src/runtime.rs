@@ -74,6 +74,9 @@ pub struct RuntimeConfig {
     pub max_body: Option<usize>,
     /// `lur.db` / `lur.kv` raise when `None`.
     pub db_path: Option<PathBuf>,
+    /// Shared by every VM built from this config so a `db_path` that names memory opens one
+    /// database for the pool; it is capped at `memory_limit`.
+    pub memory_db: Arc<crate::capabilities::db::MemoryDb>,
     /// *serve*: VM pool size, which caps concurrent handlers.
     pub pool_size: usize,
     /// *serve*: how long a request may wait for a VM, and then how long its handler
@@ -107,6 +110,7 @@ impl Default for RuntimeConfig {
             max_http_body: DEFAULT_MAX_HTTP_BODY_BYTES,
             max_body: None,
             db_path: None,
+            memory_db: Arc::default(),
             pool_size: 1,
             per_event_timeout: None,
             client_timeout: Some(Duration::from_millis(DEFAULT_CLIENT_TIMEOUT_MS)),

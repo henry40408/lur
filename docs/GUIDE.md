@@ -706,8 +706,8 @@ local dropped = lur.http.cache_clear() -- number of entries dropped
 
 ## Storage
 
-Requires `--db`, which takes a SQLite path or a `postgres://` / `postgresql://` URL; the
-scheme picks the backend at first use. There is no SQL-portability layer: placeholders and
+Requires `--db`, which takes a SQLite path, `:memory:` or a `postgres://` / `postgresql://`
+URL; the scheme picks the backend at first use. There is no SQL-portability layer: placeholders and
 types are native to the backend.
 
 ### lur.db
@@ -724,6 +724,10 @@ types are native to the backend.
   works inside it.
 - On SQLite, temporary tables and `PRAGMA` settings held by the connection last for one call,
   or until the end of the `tx` that made them.
+- `--db :memory:` keeps the database in memory: one for the whole process, shared by every
+  VM of `lur serve`, and gone when the process ends. A `lur.db` or `lur.kv` call made inside
+  `tx` that does not go through `tx` has to wait for the transaction and fails with
+  `database is locked` after a few seconds, so use `tx.exec` and `tx.query` there.
 
 ```lua
 lur.db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
@@ -805,7 +809,8 @@ Key/value store on the `--db` backend; string keys, raw-byte values.
 | `ttl(key)` | `ms, exists` | see [Expiry](#expiry) |
 
 - Inside `update`'s `fn`, a nested `lur.kv` call raises, and a `lur.db` write blocks on
-  the lock, so avoid it.
+  the lock (with `--db :memory:` a `lur.db` read waits too, and fails with
+  `database is locked` after about 5 s), so avoid it.
 
 ```lua
 lur.kv.set("greeting", "hi")

@@ -74,7 +74,15 @@ pub fn install(
         },
     )?;
     env::install(lua, &lur, config.policy.clone())?;
-    let shared = db::install(lua, &lur, config.db_path.clone())?;
+    let shared = db::install(
+        lua,
+        &lur,
+        storage::StorageConfig {
+            path: config.db_path.clone(),
+            memory: config.memory_db.clone(),
+            memory_limit: config.memory_limit,
+        },
+    )?;
     kv::install(lua, &lur, &shared)?;
     async_ops::install(lua, &lur, &factory, config.max_concurrency)?;
     args::install(lua, &lur, &config.args)?;
