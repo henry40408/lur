@@ -675,7 +675,12 @@ mod single_flight {
         }
     }
 
-    /// A leader parked in a coroutine the script never resumes.
+    // A coroutine the script made that waits for a host call is cancelled by the resume
+    // that runs it (see `tests/coroutine.rs`), so the scripts below no longer leave a
+    // leader parked: they check that nothing then waits on one, and that no flight is
+    // left behind.
+
+    /// A leader the script tries to park in a coroutine it never resumes.
     const PARK: &str = "local co = coroutine.create(function()\n\
            return lur.state.fetch('k', { ttl_ms = 60000 }, function() lur.async.sleep(50) return 1 end)\n\
          end)\n\
@@ -824,39 +829,9 @@ mod single_flight {
     }
 
     #[test]
-    fn a_leader_moved_between_sibling_tasks_never_waits_on_itself() {
-        // Review repro: t1 parks the leader, t2 resumes and re-parks it, then
-        // fetches the key while t1 waits for t2. Both orders of parking.
-        for park in [
-            format!("{PARK}\nKEEP = co"),
-            "co = coroutine.create(function()\n\
-               return lur.state.fetch('k', { ttl_ms = 60000 }, function() lur.async.sleep(50) return 1 end)\n\
-             end)"
-                .to_owned(),
-        ] {
-            let state = Arc::new(StateStore::default());
-            finishes_untimed(
-                &state,
-                format!(
-                    "{park}\n\
-                     lur.async.all({{\n\
-                       function() if coroutine.status(co) == 'suspended' then coroutine.resume(co) end\n\
-                         while not lur.state.get('t2done') do lur.async.sleep(10) end end,\n\
-                       function() lur.async.sleep(20) coroutine.resume(co)\n\
-                         local v = lur.state.fetch('k', {O}, function() return 2 end)\n\
-                         assert(v == 2, tostring(v)) lur.state.set('t2done', true) end,\n\
-                     }})"
-                ),
-            );
-            assert_eq!(state.in_flight(), 0);
-        }
-    }
-
-    #[test]
     fn a_sibling_that_parked_a_leader_then_waits_on_the_caller_does_not_deadlock() {
-        // Review repro: t1 parks a leader of `k` and then waits for t2; t2
-        // fetches `k`. Waiting on the parked leader would wait on t1, which
-        // waits on t2.
+        // t1 parks a leader of `k` and then waits for t2; t2 fetches `k`.
+        // Waiting on the parked leader would wait on t1, which waits on t2.
         for park in [PARK, PARK_TASK] {
             let state = Arc::new(StateStore::default());
             finishes_untimed(
@@ -876,7 +851,7 @@ mod single_flight {
     }
 
     #[test]
-    fn every_way_to_park_a_leader_hands_off_when_its_resume_returns() {
+    fn every_way_to_park_a_leader_leaves_nothing_to_wait_on_when_its_resume_returns() {
         let get = format!(
             "local v, s = lur.state.fetch('k', {O}, function() return 2 end)\n\
              assert(v == 2 and s == 'miss', tostring(v) .. ' ' .. tostring(s))"
@@ -886,7 +861,7 @@ mod single_flight {
         for (name, park) in [
             (
                 "wrap",
-                format!("local g = coroutine.wrap(function() return {lead} end) g() KEEP = g"),
+                format!("local g = coroutine.wrap(function() return {lead} end) pcall(g) KEEP = g"),
             ),
             (
                 "pcall(resume)",
@@ -950,80 +925,6 @@ mod single_flight {
             );
             assert_eq!(state.in_flight(), 0, "{name}");
         }
-    }
-
-    #[test]
-    fn a_scheduler_forwarding_the_pending_yield_completes_without_single_flight() {
-        // A script-level scheduler that passes mlua's pending yield up to the
-        // host. Each forward returns the resume, which hands the leader off;
-        // the script still completes, but another VM's concurrent miss loads
-        // too (a duplicate load, never a deadlock).
-        let state = Arc::new(StateStore::default());
-        let load = counted("", "lur.async.sleep(300) return 'v'");
-        let forward = format!(
-            "local co = coroutine.create(function() return lur.state.fetch('k', {O}, {load}) end)\n\
-             local r\n\
-             while true do\n\
-               local ok, v = coroutine.resume(co) assert(ok, v)\n\
-               if coroutine.status(co) == 'dead' then r = v break end\n\
-               coroutine.yield(v)\n\
-             end\n\
-             assert(r == 'v', tostring(r))"
-        );
-        let a = spawn(&state, forward, ms(0), secs(10));
-        let b = spawn(
-            &state,
-            format!("assert(lur.state.fetch('k', {O}, {load}) == 'v')"),
-            ms(50),
-            secs(10),
-        );
-        a.join().unwrap().expect("the forwarding script completes");
-        b.join().unwrap().expect("the other VM completes");
-        check(
-            &state,
-            "assert(lur.state.get('runs') == 2, lur.state.get('runs'))",
-        );
-        assert_eq!(state.in_flight(), 0);
-    }
-
-    #[test]
-    fn a_parked_leader_is_spotted_when_its_coroutine_moved_between_tasks() {
-        // `co` (a combinator call) is first resumed by t1, then driven by t2.
-        // Inside it, x parks `inner`, whose task leads 'k' at resume depth
-        // 2; resuming `inner` returned, so the flight is gone and x loads
-        // itself rather than wait (here until t1 ends).
-        let state = Arc::new(StateStore::default());
-        finishes_untimed(
-            &state,
-            format!(
-                "local O = {O}\n\
-                 local co = coroutine.create(function()\n\
-                   return lur.async.all({{ function()\n\
-                     local inner = coroutine.create(function()\n\
-                       lur.async.all({{ function()\n\
-                         return lur.state.fetch('k', O, function() lur.async.sleep(50) return 1 end)\n\
-                       end }})\n\
-                     end)\n\
-                     coroutine.resume(inner) KEEP = inner\n\
-                     lur.async.sleep(100)\n\
-                     local v, s = lur.state.fetch('k', O, function() return 2 end)\n\
-                     assert(not DONE, 'waited for the task that parked the leader')\n\
-                     assert(v == 2 and s == 'miss', tostring(v) .. ' ' .. tostring(s))\n\
-                     FETCHED = true\n\
-                   end }})\n\
-                 end)\n\
-                 lur.async.all({{\n\
-                   function() assert(coroutine.resume(co)) lur.async.sleep(1500) DONE = true end,\n\
-                   function() lur.async.sleep(20)\n\
-                     while coroutine.status(co) ~= 'dead' do\n\
-                       local ok, err = coroutine.resume(co) assert(ok, err) lur.async.sleep(10)\n\
-                     end\n\
-                   end,\n\
-                 }})\n\
-                 assert(FETCHED, 'x never fetched')"
-            ),
-        );
-        assert_eq!(state.in_flight(), 0);
     }
 
     #[test]

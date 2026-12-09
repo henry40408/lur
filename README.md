@@ -101,7 +101,8 @@ Every capability is denied until a policy grants it. Two profiles set the baseli
 
 `os.execute`, `io`, `loadfile`/`dofile`, and `package` are absent; `require`, `getfenv`,
 `setfenv`, and `loadstring` are removed (they would reach the writable global
-environment). `string`, `table`, `math`, `bit32`, `utf8`, and `coroutine` remain. Globals
+environment). `string`, `table`, `math`, `bit32`, `utf8`, and `coroutine` remain (a `lur.*` call that waits cannot run inside a coroutine; see
+[`lur.async`](#lurasync)). Globals
 and the whole `lur.*` tree (nested tables included) are frozen, so scripts cannot monkeypatch
 `lur.*`; in server mode every request/job starts from the globals `app.lua` left at load
 (see [Server mode](#server-mode-lur-serve)).
@@ -838,6 +839,17 @@ Expiry: pass `{ ttl_ms = n }` (positive milliseconds) as the last argument of
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
 - `--max-concurrency` caps in-flight tasks per VM.
+- A `lur.*` call that has to wait (a sleep, I/O, a combinator, `lur.db.tx`, a `fetch` that
+  waits for its `fn` or for another caller's) cannot run inside a coroutine made by
+  `coroutine.create` or `coroutine.wrap`, so whether a call waits can depend on other
+  traffic. The resume fails with `a lur call that waits cannot run inside a coroutine…`
+  (a `wrap` function raises it) and the coroutine is dead. The call is cancelled, and what
+  it holds is freed by the next garbage collection (calls inside its own tasks, by later
+  ones). Call it from the script or from a task instead. A coroutine that only yields its
+  own values is unaffected. A task's own coroutine is not yours to drive:
+  `coroutine.resume` on it fails and `coroutine.close` raises, while it waits.
+  (`coroutine.resume`/`wrap`/`running` are lur's own for this; otherwise they behave as
+  Luau's.)
 - `settled` holds failed tasks' error messages until every task has ended. If they go over
   the memory limit, the call raises and the tasks still running are cancelled.
 - Errors from tasks: a `lur.validate` or `lur.serve.abort` table reaches `pcall` around
@@ -880,10 +892,10 @@ Process-wide state shared across the VM pool, primitives only.
   value (including `nil` and an uncacheable one) as `"hit"`, or its error, after the same
   stale fallback. If the running caller times out or is cancelled, one waiter runs `fn`
   instead. A `fetch` that would wait on itself runs its own `fn` directly instead of
-  deadlocking. That covers a `fetch` from inside `fn` (same key, or a cycle of keys), and
-  one on a key whose `fn` this run left suspended in a coroutine: once the
-  `coroutine.resume` (or `wrap` call) running `fn` returns, the next caller runs `fn`
-  itself. (`coroutine.resume`/`wrap` are lur's own for this; they behave as Luau's.) Waiters
+  deadlocking. That covers a `fetch` from inside `fn` (same key, or a cycle of keys). A
+  `fetch` that waits inside a coroutine from `coroutine.create`/`wrap` (for its `fn`, or
+  for another caller's) is cancelled with an error (see [`lur.async`](#lurasync)), and
+  its key is free at once. Waiters
   do not store: the first `fn` to finish does (normally the running caller's), with its
   caller's `ttl_ms`/`stale_ms`.
   Waiters get a loader's error as plain text: a `lur.serve.abort` inside `fn` reaches them
