@@ -858,6 +858,104 @@ fn needs_reclaim<T>(result: &Result<T, CallError>) -> bool {
     }
 }
 
+/// A move back of the wall clock up to this size between two readings is a leap
+/// second or slew, not a correction: the schedule keeps its place, so a tick
+/// that already fired does not fire again. Anything larger is taken as the
+/// clock being set right, and the schedule restarts from the new reading.
+/// Readings are as far apart as the sleep between them, so a step during a
+/// sleep of `w` is only noticed past `w` plus this.
+const CLOCK_STEP_TOLERANCE: Duration = Duration::from_secs(5);
+
+/// The longest the loop sleeps before reading the wall clock again. The timer
+/// is monotonic, so without this cap a clock step or a host suspend during a
+/// long sleep would go unnoticed until the sleep ends, possibly a day later.
+const MAX_SLEEP: Duration = Duration::from_secs(60);
+
+/// What a cron loop does next, given the wall clock.
+#[derive(Debug, PartialEq, Eq)]
+enum Tick {
+    /// Sleep this long (at most `MAX_SLEEP`), then ask again.
+    Wait(Duration),
+    /// The scheduled instant has been reached.
+    Fire,
+    /// The wall clock reads this much earlier than at the previous reading,
+    /// more than `CLOCK_STEP_TOLERANCE`. The schedule has restarted from the
+    /// new reading; ask again.
+    ClockMovedBack(Duration),
+}
+
+/// Decides from wall-clock readings alone when a cron job is due.
+///
+/// The timer that sleeps between readings is monotonic, so it can return
+/// before the wall clock reaches the scheduled instant (clock slew, or a
+/// clock stepped back). Firing on every wake would run one tick twice, so a
+/// wake only fires once the wall clock has reached the instant, and a tick is
+/// never scheduled at or before one already fired. A late wake still fires
+/// once, and the ticks it slept through are not replayed.
+///
+/// Holding on to `due` and `last_fired` would stall the job for as long as a
+/// large backward step (a clock set 8 hours ahead at boot, then corrected), so
+/// a step beyond `CLOCK_STEP_TOLERANCE` drops both and the job carries on from
+/// the new time. Ticks the clock then re-reads run again: they are on the new
+/// timeline.
+struct Ticker {
+    schedule: Cron,
+    /// The tick being waited for.
+    due: Option<Timestamp>,
+    /// The latest tick fired. Later ticks are found after it even when the
+    /// wall clock reads earlier.
+    last_fired: Option<Timestamp>,
+    /// The previous wall-clock reading, to notice a step back.
+    last_seen: Option<Timestamp>,
+}
+
+impl Ticker {
+    fn new(schedule: Cron) -> Self {
+        Self {
+            schedule,
+            due: None,
+            last_fired: None,
+            last_seen: None,
+        }
+    }
+
+    /// An `Err` means the schedule has no later tick.
+    fn poll(&mut self, now: Timestamp) -> Result<Tick, croner::errors::CronError> {
+        let previous = self.last_seen.replace(now);
+        if let Some(step) = step_back(previous, now) {
+            self.due = None;
+            self.last_fired = None;
+            return Ok(Tick::ClockMovedBack(step));
+        }
+        let due = match self.due {
+            Some(due) => due,
+            None => *self.due.insert(self.next_tick_after(now)?),
+        };
+        let remaining = due.duration_since(now);
+        if remaining.is_positive() {
+            return Ok(Tick::Wait(remaining.unsigned_abs().min(MAX_SLEEP)));
+        }
+        self.due = None;
+        self.last_fired = Some(due);
+        Ok(Tick::Fire)
+    }
+
+    fn next_tick_after(&self, now: Timestamp) -> Result<Timestamp, croner::errors::CronError> {
+        let after = self.last_fired.map_or(now, |last| last.max(now));
+        let next = self
+            .schedule
+            .find_next_occurrence(&after.to_zoned_datetime(TimeZone::UTC), false)?;
+        Ok(next.timestamp())
+    }
+}
+
+/// How far `now` reads before `previous`, when that is more than
+/// `CLOCK_STEP_TOLERANCE`.
+fn step_back(previous: Option<Timestamp>, now: Timestamp) -> Option<Duration> {
+    let behind = Duration::try_from(previous?.duration_since(now)).ok()?;
+    (behind > CLOCK_STEP_TOLERANCE).then_some(behind)
+}
+
 /// Sleep to each next fire and run the job. Single-flight by default (a tick
 /// is skipped while the previous run is in flight); missed ticks are never
 /// replayed.
@@ -868,40 +966,43 @@ async fn cron_loop(
     crons: TaskTracker,
 ) {
     let in_flight = Arc::new(AtomicBool::new(false));
+    let mut ticker = Ticker::new(job.schedule.clone());
     loop {
-        let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
-        let next = match job.schedule.find_next_occurrence(&now, false) {
-            Ok(next) => next,
+        match ticker.poll(Timestamp::now()) {
             // A past or mistyped year loads fine, so say that it will not run.
             Err(e) => {
                 warn!("cron[{}]: will not fire again: {e}", job.name);
                 return;
             }
-        };
-        let wait = next
-            .timestamp()
-            .duration_since(Timestamp::now())
-            .try_into()
-            .unwrap_or(Duration::ZERO);
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            _ = shutdown.changed() => return,
-        }
-        if *shutdown.borrow() {
-            return; // shutdown raced the timer → stop scheduling new runs
-        }
+            Ok(Tick::ClockMovedBack(step)) => {
+                warn!(
+                    "cron[{}]: wall clock moved back by {step:?}; rescheduling",
+                    job.name
+                );
+            }
+            Ok(Tick::Wait(wait)) => {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = shutdown.changed() => return,
+                }
+                if *shutdown.borrow() {
+                    return; // shutdown raced the timer → stop scheduling new runs
+                }
+            }
+            Ok(Tick::Fire) => {
+                if !job.overlap && in_flight.swap(true, Ordering::SeqCst) {
+                    continue; // previous run still in flight → skip this tick
+                }
 
-        if !job.overlap && in_flight.swap(true, Ordering::SeqCst) {
-            continue; // previous run still in flight → skip this tick
+                let server = server.clone();
+                let job = job.clone();
+                let in_flight = in_flight.clone();
+                crons.spawn(async move {
+                    server.run_cron(&job).await;
+                    in_flight.store(false, Ordering::SeqCst);
+                });
+            }
         }
-
-        let server = server.clone();
-        let job = job.clone();
-        let in_flight = in_flight.clone();
-        crons.spawn(async move {
-            server.run_cron(&job).await;
-            in_flight.store(false, Ordering::SeqCst);
-        });
     }
 }
 
@@ -1882,6 +1983,283 @@ mod tests {
         ] {
             assert!(reason(spec).contains("start year"), "{spec}");
         }
+    }
+
+    fn at(instant: &str) -> Timestamp {
+        instant.parse().unwrap()
+    }
+
+    fn every_second() -> Ticker {
+        Ticker::new(parse_cron_spec("* * * * * *").unwrap())
+    }
+
+    fn every_minute() -> Ticker {
+        Ticker::new(parse_cron_spec("0 * * * * *").unwrap())
+    }
+
+    /// What `poll` answers when the tick is `ms` milliseconds away.
+    fn waits(ms: u64) -> Tick {
+        Tick::Wait(Duration::from_millis(ms))
+    }
+
+    /// Drives a ticker the way `cron_loop` does until it has fired `count`
+    /// times, on a simulated wall clock that starts at `start`. `slept` says
+    /// how far the wall clock moves during a sleep of the requested length.
+    /// Returns, per fire, the wall clock reading and the tick that fired.
+    fn drive(
+        start: &str,
+        count: usize,
+        mut slept: impl FnMut(Duration) -> Duration,
+    ) -> Vec<(Timestamp, Timestamp)> {
+        let mut ticker = every_second();
+        let mut now = at(start);
+        let mut fired = Vec::new();
+        for _ in 0..1_000 {
+            if fired.len() == count {
+                return fired;
+            }
+            match ticker.poll(now).unwrap() {
+                Tick::Wait(wait) => now = now.checked_add(slept(wait)).unwrap(),
+                Tick::Fire => fired.push((now, ticker.last_fired.unwrap())),
+                Tick::ClockMovedBack(step) => panic!("the clock moved back by {step:?}"),
+            }
+        }
+        panic!("fired {} of {count} times: {fired:?}", fired.len());
+    }
+
+    fn ticks_of(fired: &[(Timestamp, Timestamp)]) -> Vec<Timestamp> {
+        fired.iter().map(|&(_, tick)| tick).collect()
+    }
+
+    const NEXT_THREE_SECONDS: [&str; 3] = [
+        "2026-01-01T00:00:01Z",
+        "2026-01-01T00:00:02Z",
+        "2026-01-01T00:00:03Z",
+    ];
+
+    #[test]
+    fn a_timer_that_wakes_on_time_fires_each_tick_once() {
+        let fired = drive("2026-01-01T00:00:00.5Z", 3, |wait| wait);
+        assert_eq!(ticks_of(&fired), NEXT_THREE_SECONDS.map(at));
+    }
+
+    #[test]
+    fn a_timer_that_wakes_early_fires_each_tick_once() {
+        // Every other sleep returns 5ms before the wall clock reaches the tick.
+        let mut early = true;
+        let fired = drive("2026-01-01T00:00:00.5Z", 3, |wait| {
+            let slept = if early {
+                wait.saturating_sub(Duration::from_millis(5))
+            } else {
+                wait
+            };
+            early = !early;
+            slept
+        });
+        assert_eq!(ticks_of(&fired), NEXT_THREE_SECONDS.map(at));
+        for (woke, tick) in fired {
+            assert!(woke >= tick, "fired {tick} early, at {woke}");
+        }
+    }
+
+    #[test]
+    fn an_early_wake_sleeps_the_remainder_instead_of_firing() {
+        let mut ticker = every_second();
+        let wait = |ms| Ok(Tick::Wait(Duration::from_millis(ms)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:00.5Z")), wait(500));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:00.995Z")), wait(5));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:01Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_clock_stepped_back_after_a_fire_does_not_fire_that_tick_again() {
+        let mut ticker = every_second();
+        assert_eq!(
+            ticker.poll(at("2026-01-01T00:00:00.5Z")),
+            Ok(Tick::Wait(Duration::from_millis(500)))
+        );
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:01Z")), Ok(Tick::Fire));
+        // The wall clock now reads before the tick that just fired.
+        assert_eq!(
+            ticker.poll(at("2026-01-01T00:00:00.5Z")),
+            Ok(Tick::Wait(Duration::from_millis(1500)))
+        );
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:02Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_clock_stepped_back_while_waiting_keeps_waiting() {
+        let mut ticker = every_second();
+        assert_eq!(
+            ticker.poll(at("2026-01-01T00:00:00.5Z")),
+            Ok(Tick::Wait(Duration::from_millis(500)))
+        );
+        assert_eq!(
+            ticker.poll(at("2026-01-01T00:00:00.2Z")),
+            Ok(Tick::Wait(Duration::from_millis(800)))
+        );
+    }
+
+    #[test]
+    fn a_late_wake_fires_once_and_skips_the_ticks_it_slept_through() {
+        // Each sleep overshoots by 5s, so the ticks in between are missed.
+        let fired = drive("2026-01-01T00:00:00.5Z", 3, |wait| {
+            wait + Duration::from_secs(5)
+        });
+        let expected = [
+            "2026-01-01T00:00:01Z",
+            "2026-01-01T00:00:07Z",
+            "2026-01-01T00:00:13Z",
+        ];
+        assert_eq!(ticks_of(&fired), expected.map(at));
+    }
+
+    #[test]
+    fn a_wake_a_fraction_of_a_second_late_fires_once_and_waits_for_the_next_tick() {
+        let mut ticker = every_second();
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:00.5Z")), Ok(waits(500)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:01.3Z")), Ok(Tick::Fire));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:01.3Z")), Ok(waits(700)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:02Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_large_step_back_before_any_fire_reschedules_from_the_new_time() {
+        // The clock reads 8 hours ahead at start-up, then is set right.
+        let mut ticker = every_minute();
+        assert_eq!(ticker.poll(at("2026-01-01T08:00:30Z")), Ok(waits(30_000)));
+        let corrected = at("2026-01-01T00:00:40Z");
+        assert_eq!(
+            ticker.poll(corrected),
+            Ok(Tick::ClockMovedBack(Duration::from_secs(8 * 3600 - 10)))
+        );
+        assert_eq!(ticker.poll(corrected), Ok(waits(20_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:00Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_large_step_back_after_a_fire_keeps_the_job_running_on_the_new_timeline() {
+        // The clock reads a year ahead, a tick fires, then the clock is set right.
+        let mut ticker = every_minute();
+        assert_eq!(ticker.poll(at("2027-01-01T00:00:30Z")), Ok(waits(30_000)));
+        assert_eq!(ticker.poll(at("2027-01-01T00:01:00Z")), Ok(Tick::Fire));
+        let corrected = at("2026-01-01T00:02:30Z");
+        assert_eq!(
+            ticker.poll(corrected),
+            Ok(Tick::ClockMovedBack(Duration::from_secs(365 * 86_400 - 90)))
+        );
+        assert_eq!(ticker.poll(corrected), Ok(waits(30_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:03:00Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_forward_jump_that_is_later_corrected_keeps_the_job_running() {
+        let mut ticker = every_minute();
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:30Z")), Ok(waits(30_000)));
+        // A day ahead: the tick that was due fires once, the next is a minute on.
+        assert_eq!(ticker.poll(at("2026-01-02T00:00:45Z")), Ok(Tick::Fire));
+        assert_eq!(ticker.poll(at("2026-01-02T00:00:45Z")), Ok(waits(15_000)));
+        let corrected = at("2026-01-01T00:00:50Z");
+        assert_eq!(
+            ticker.poll(corrected),
+            Ok(Tick::ClockMovedBack(Duration::from_secs(86_400 - 5)))
+        );
+        assert_eq!(ticker.poll(corrected), Ok(waits(10_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:00Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_step_back_is_ridden_out_up_to_the_tolerance_and_reschedules_beyond_it() {
+        let fired_at_eleven = || {
+            let mut ticker = every_second();
+            assert_eq!(ticker.poll(at("2026-01-01T00:00:10.5Z")), Ok(waits(500)));
+            assert_eq!(ticker.poll(at("2026-01-01T00:00:11Z")), Ok(Tick::Fire));
+            ticker
+        };
+        // Exactly the tolerance back: tick :11 has fired, so the next is :12.
+        assert_eq!(
+            fired_at_eleven().poll(at("2026-01-01T00:00:06Z")),
+            Ok(waits(6_000))
+        );
+        // A little more: the clock was set, and :06 is on the new timeline.
+        let mut ticker = fired_at_eleven();
+        let corrected = at("2026-01-01T00:00:05.5Z");
+        assert_eq!(
+            ticker.poll(corrected),
+            Ok(Tick::ClockMovedBack(Duration::from_millis(5_500)))
+        );
+        assert_eq!(ticker.poll(corrected), Ok(waits(500)));
+    }
+
+    #[test]
+    fn each_large_step_back_is_reported_once() {
+        let mut ticker = every_minute();
+        assert_eq!(ticker.poll(at("2026-01-01T08:00:30Z")), Ok(waits(30_000)));
+        let first = at("2026-01-01T04:00:30Z");
+        assert_eq!(
+            ticker.poll(first),
+            Ok(Tick::ClockMovedBack(Duration::from_secs(4 * 3600)))
+        );
+        assert_eq!(ticker.poll(first), Ok(waits(30_000)));
+        // The clock is set back again, past the reading that followed the first step.
+        let second = at("2026-01-01T00:00:20Z");
+        assert_eq!(
+            ticker.poll(second),
+            Ok(Tick::ClockMovedBack(Duration::from_secs(4 * 3600 + 10)))
+        );
+        assert_eq!(ticker.poll(second), Ok(waits(40_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:00Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_step_back_smaller_than_the_sleep_in_progress_goes_unnoticed_and_repeats_nothing() {
+        // Readings are a sleep apart, so a 30 s step back during a 60 s sleep
+        // shows as a 30 s step forward: no warning, and no tick runs twice.
+        let mut ticker = every_minute();
+        assert_eq!(ticker.poll(at("2026-01-01T00:00:30Z")), Ok(waits(30_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:00Z")), Ok(Tick::Fire));
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:00Z")), Ok(waits(60_000)));
+        // The 60 s sleep ends with the clock 30 s set back: it reads 00:01:30,
+        // so the 00:02:00 tick is only 30 s off and the job just runs later.
+        assert_eq!(ticker.poll(at("2026-01-01T00:01:30Z")), Ok(waits(30_000)));
+        assert_eq!(ticker.poll(at("2026-01-01T00:02:00Z")), Ok(Tick::Fire));
+    }
+
+    #[test]
+    fn a_sleep_never_outlasts_the_cap() {
+        let mut ticker = Ticker::new(parse_cron_spec("0 0 0 1 1 *").unwrap());
+        let now = at("2026-06-01T00:00:00Z");
+        assert_eq!(ticker.poll(now), Ok(Tick::Wait(MAX_SLEEP)));
+        // Woken at the cap, the tick is still far off: sleep again, never fire.
+        let later = now.checked_add(MAX_SLEEP).unwrap();
+        assert_eq!(ticker.poll(later), Ok(Tick::Wait(MAX_SLEEP)));
+    }
+
+    #[test]
+    fn a_distant_tick_is_reached_in_capped_sleeps_and_fires_once() {
+        let mut ticker = Ticker::new(parse_cron_spec("0 0 * * * *").unwrap());
+        let mut now = at("2026-01-01T00:00:30Z");
+        let mut sleeps = 0;
+        loop {
+            match ticker.poll(now).unwrap() {
+                Tick::Wait(wait) => {
+                    assert!(wait <= MAX_SLEEP, "{wait:?}");
+                    sleeps += 1;
+                    now = now.checked_add(wait).unwrap();
+                }
+                Tick::Fire => break,
+                Tick::ClockMovedBack(step) => panic!("the clock moved back by {step:?}"),
+            }
+            assert!(sleeps < 1_000, "never fired");
+        }
+        assert_eq!(now, at("2026-01-01T01:00:00Z"));
+        assert_eq!(sleeps, 60, "59 sleeps of the cap and one of 30s");
+    }
+
+    #[test]
+    fn a_schedule_with_no_later_tick_is_an_error() {
+        let mut ticker = Ticker::new(parse_cron_spec("0 0 0 1 1 * 2020").unwrap());
+        assert!(ticker.poll(at("2026-01-01T00:00:00Z")).is_err());
     }
 
     #[test]
