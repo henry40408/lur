@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796392137439,
+  "lastUpdate": 1796818426912,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12437,6 +12437,126 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 77145808,
             "range": "± 1030733",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea3aaed3b7fb61bc52679c0cca7dc1faf20920cc",
+          "message": "chore(deps): bump rust-toolchain from 1.100.0 to 1.100.1 (#289)\n\nBumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.100.0 to 1.100.1.\n- [Release notes](https://github.com/rust-lang/rust/releases)\n- [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)\n- [Commits](https://github.com/rust-lang/rust/compare/1.100.0...1.100.1)\n\n---\nupdated-dependencies:\n- dependency-name: rust-toolchain\n  dependency-version: 1.100.1\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-09T20:05:44+08:00",
+          "tree_id": "3f61c3e4fe89460551336c3b3f9dc55646a24af9",
+          "url": "https://github.com/henry40408/lur/commit/ea3aaed3b7fb61bc52679c0cca7dc1faf20920cc"
+        },
+        "date": 1796818426090,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 287358,
+            "range": "± 2652",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 4165,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 146668,
+            "range": "± 1454",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 16748070,
+            "range": "± 428494",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2624373,
+            "range": "± 18906",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1494658,
+            "range": "± 31891",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1604471,
+            "range": "± 31859",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2137481,
+            "range": "± 31397",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1080436,
+            "range": "± 25634",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1255276,
+            "range": "± 23292",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 9169,
+            "range": "± 63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 9571,
+            "range": "± 187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 12720,
+            "range": "± 111",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 241818,
+            "range": "± 2091",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 968883,
+            "range": "± 8284",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 80806190,
+            "range": "± 1570199",
             "unit": "ns/iter"
           }
         ]
