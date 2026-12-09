@@ -287,8 +287,10 @@ mod tests {
     /// `mlua-sys` upgrade must be checked by hand. When this fails: diff `lcorolib.cpp`
     /// (`auxresume`, `coresumey`, `auxwrapy`, `cowrap`) between the two versions, re-check
     /// `MAX_CSTACK` against `mlua-sys`'s vendored build (`set_max_cstack_size`) and the
-    /// header of this file, then update the versions below. `tests/coroutine.rs` still
-    /// has to pass: it diffs this module against the builtins.
+    /// header of this file, re-check what `src/coroutine_cap.rs` relies on (`coclose`,
+    /// `db_info`, `resume_error`, `MAX_STACK_SIZE`, and which code allocates on another
+    /// thread unprotected), then update the versions below. `tests/coroutine.rs` still
+    /// has to pass: it diffs both modules against the builtins.
     #[test]
     fn luau_and_mlua_sys_versions_are_the_ones_resume_was_checked_against() {
         assert_eq!(locked("luau0-src"), "0.22.0+luau740");

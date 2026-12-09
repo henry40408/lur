@@ -48,6 +48,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
+use crate::async_call;
 use crate::capabilities::raise;
 use crate::capabilities::serve::{
     Abort, AbortSlot, PendingAbort, Registry, ServeCtx, abort_table, status_arg,
@@ -541,7 +542,10 @@ impl Server {
 
         // Decoding is part of the run: reading the response table can call back
         // into the script through `__index`.
-        let call = async { response_from(&vm.lua, handler.call_async(req_table).await?) };
+        let call = async {
+            let reply = async_call::call(&vm.lua, handler, req_table).await?;
+            response_from(&vm.lua, reply)
+        };
         let run = Run {
             timeout: self.per_event_timeout,
             in_request: true,
@@ -566,7 +570,7 @@ impl Server {
         let vm = checked.vm();
         let handler = &vm.cron_handlers[job.id];
         let timeout = job.timeout.or(self.per_event_timeout);
-        let call = handler.call_async::<MultiValue>(());
+        let call = async_call::call::<MultiValue>(&vm.lua, handler, ());
         let run = Run {
             timeout,
             in_request: false,
@@ -690,7 +694,7 @@ async fn warm_up_vm(
 ) -> Result<Warmed, RunError> {
     let registry = Registry::default();
     let (lua, deadline) = build_lua(config, Some(&registry))?;
-    let top = crate::runtime::script_chunk(&lua, source, chunk_name).exec_async();
+    let top = async_call::exec(&lua, crate::runtime::script_chunk(&lua, source, chunk_name));
     // No timeout here, but the same end-of-run cleanup.
     crate::runtime::with_timeout(&lua, &deadline, None, top)
         .await
@@ -1428,7 +1432,8 @@ fn valid_fn(lua: &Lua, req: &mlua::Table, query: bool) -> mlua::Result<Value> {
                 None => source,
             };
 
-            let (ok, value): (bool, Value) = try_fn.call_async((schema, input)).await?;
+            let (ok, value): (bool, Value) =
+                async_call::call(&lua, &try_fn, (schema, input)).await?;
             if ok {
                 return Ok((true, value));
             }
@@ -1661,7 +1666,8 @@ fn valid_body_fn(
                 BodyInput::Rejected(abort) => return aborted(&lua, &ctx, abort),
             };
 
-            let (ok, value): (bool, Value) = try_fn.call_async((schema, input)).await?;
+            let (ok, value): (bool, Value) =
+                async_call::call(&lua, &try_fn, (schema, input)).await?;
             if ok {
                 return Ok((true, value));
             }

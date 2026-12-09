@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use lur::runtime::RuntimeConfig;
+use lur::runtime::{RunError, RuntimeConfig};
 use lur::serve::{RawRequest, Server};
 
 fn serve(source: &str) -> Server {
@@ -587,6 +587,25 @@ fn a_run_that_fills_the_memory_cap_leaves_the_vm_usable() {
     for _ in 0..5 {
         assert_eq!(body_of(&s, "/fill"), "ok");
         assert_eq!(body_of(&s, "/ping"), "pong");
+    }
+}
+
+#[test]
+fn a_request_failing_at_the_memory_cap_leaves_the_server_running() {
+    let s = serve_capped(&format!(
+        "{helpers}
+         lur.serve.http('GET', '/fail', function() deep(0, exhaust) end)
+         lur.serve.http('GET', '/ping', function() return {{ body = 'pong' }} end)",
+        helpers = include_str!("fixtures/fail_at_cap.lua"),
+    ));
+    for _ in 0..3 {
+        s.dispatch("GET", "/fail", b"")
+            .expect_err("the handler runs out of memory");
+        // The fixture keeps the cap full, so this one may run out of memory too.
+        match s.dispatch("GET", "/ping", b"") {
+            Ok(response) => assert_eq!(response.body, b"pong"),
+            Err(err) => assert!(matches!(err, RunError::OutOfMemory), "{err:?}"),
+        }
     }
 }
 

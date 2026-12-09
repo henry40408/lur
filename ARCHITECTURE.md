@@ -41,6 +41,8 @@ One binary, two modes, one shared core:
 | `src/watchdog.rs` | Ends a script run that is still there after `--timeout` ([below](#blocking-calls-on-the-standard-streams)). Not in the library; uses `unsafe`. |
 | `src/stdin.rs` | Standard input behind one buffer, with a deadline for each read. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
+| `src/async_call.rs` | Every asynchronous call into Luau, [safe at the memory cap](#calls-at-the-memory-cap). |
+| `src/coroutine_cap.rs` | Luau's builtins that [allocate on another coroutine](#other-coroutines-at-the-memory-cap) (`coroutine.close`, `debug.info`), made safe at the memory cap; uses `unsafe`. |
 | `src/host_memory.rs` | Per-VM budget for memory native code holds outside the Luau heap: `Meter`, `Charge`. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
 | `src/client_io.rs` | *serve*: time limits on a client that stops sending a body or taking a response. |
@@ -60,7 +62,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
-| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `watchdog.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
 | `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
 ## Shared core: `build_lua`
@@ -78,7 +80,9 @@ Both modes build VMs via [`runtime::build_lua`](src/runtime.rs). Order is load-b
    keep mutable state in a lur-visible table; per-request results are created later and stay
    mutable. `every_lur_table_is_deeply_frozen` walks the tree so a new unfrozen table fails CI.
    `lur.state`'s install also replaces `coroutine.resume` and `coroutine.wrap` (see
-   [`lur.state`](#lurstate)), which only works before the freeze.
+   [`lur.state`](#lurstate)), and `coroutine_cap::install`, right after, replaces
+   `coroutine.close` and `debug.info` (see
+   [below](#other-coroutines-at-the-memory-cap)); both only work before the freeze.
 3. **`sandbox(true)`** freezes globals (`rawset` can't reopen them). Luau already lacks
    `os.execute`, `io`, `loadfile`/`dofile`, `package`.
 4. **Deadline interrupt.** Reads a shared `Deadline = Arc<Mutex<Option<Instant>>>`; past the
@@ -170,6 +174,47 @@ happening:
   against `scraper`'s own result.
 - **Rejected:** a GC after every run (hot-path cost); a GC loop alone (one collection only
   frees one level of nested `lur.async` tasks).
+
+#### Calls at the memory cap
+
+mlua runs `Function::call_async` on a coroutine of its own and resets it (`lua_resetthread`)
+when the future is dropped. After a failure or a cancellation that reset makes Luau allocate
+smaller blocks, and mlua leaves it unprotected: when the memory cap refuses them, the Luau
+exception unwinds into Rust and the process aborts, a server with every request on it. So all
+such calls go through [`async_call`](src/async_call.rs), which drops them with the cap lifted:
+
+- A call that ended is dropped by `call` itself.
+- A pending call is dropped by whatever cancels it: `with_timeout` through `owned` (expiry,
+  or its own future dropped), a combinator that settles early through `uncapped`. New code
+  that can drop a pending call must do the same.
+- `call` has no drop guard of its own. Its future often lives inside one Lua owns, which a GC
+  can drop, and touching the state then panics; mlua resets nothing in that case.
+- `clippy.toml` refuses mlua's async call methods elsewhere.
+
+**Rationale.** No script code runs while the cap is lifted, and a reset takes the same small
+amount whatever the coroutine ran. `call` is not an `async fn`, because a combinator keeps one
+such future per running or waiting task. Rejected: collecting garbage before the reset (it
+guarantees nothing, and costs a full GC per failed call), and a larger cap for the duration
+(any fixed headroom is the same guess with a second number).
+
+#### Other coroutines at the memory cap
+
+Outside a protected call on it, no coroutine but the running one can raise an error. A refused
+allocation there fails an assertion that release builds keep, and the process dies. Besides the
+dropped calls above, three paths can allocate that way;
+[`coroutine_cap`](src/coroutine_cap.rs) covers them:
+
+| Path | Handling |
+|---|---|
+| `coroutine.close` resets the coroutine | Replaced: runs Luau's own with the cap lifted, once its arguments are known to be accepted. |
+| `debug.info(co, ...)` reserves a stack slot on `co` | Replaced: reserves it first, protected and under the cap; if refused, the caller gets the memory error. |
+| A resume nested too deeply stores `"C stack overflow"` on the coroutine | The string is held from the start, so Luau, which interns strings, allocates none. |
+
+Lifting the cap for `close` leaves the heap no larger: a reset only shrinks, holding both
+sizes (about 1 KB more) for a moment. `debug.info` could grow it, one coroutine's stack at a
+time, which is why it does not lift the cap. So it also reports the memory error for a
+coroutine whose top frame already holds a million values, where Luau's own would not.
+A Luau upgrade has to look for new paths (the version test in `state/resume.rs`).
 
 #### Blocking calls on the standard streams
 

@@ -22,9 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlua::chunk::{Chunk, ChunkMode};
-use mlua::{Lua, MultiValue, Value, VmState};
+use mlua::{Function, Lua, MultiValue, Value, VmState};
 use thiserror::Error;
 
+use crate::async_call;
 use crate::capabilities::serve::Registry;
 use crate::policy::Policy;
 
@@ -258,6 +259,7 @@ pub(crate) fn build_lua(
 
     crate::host_memory::install(&lua, config.memory_limit);
     crate::capabilities::install(&lua, config, serve)?;
+    crate::coroutine_cap::install(&lua)?;
 
     lua.sandbox(true)?;
 
@@ -333,11 +335,14 @@ impl Runtime {
     }
 
     pub fn run(&self, source: &str) -> Result<(), RunError> {
-        self.guarded(None, self.chunk(source).exec_async())
+        self.guarded(None, async_call::exec(&self.lua, self.chunk(source)))
     }
 
     pub fn run_with_timeout(&self, source: &str, timeout: Duration) -> Result<(), RunError> {
-        self.guarded(Some(timeout), self.chunk(source).exec_async())
+        self.guarded(
+            Some(timeout),
+            async_call::exec(&self.lua, self.chunk(source)),
+        )
     }
 
     /// Map the top-level `return` to an exit code: a number → that
@@ -354,8 +359,20 @@ impl Runtime {
                 .into_function()
                 .map_err(RunError::Script)?;
         }
-        let values = self.guarded(timeout, self.chunk(source).eval_async::<MultiValue>())?;
+        let run = async {
+            let main = self.expression_or_block(source)?;
+            async_call::call::<MultiValue>(&self.lua, &main, ()).await
+        };
+        let values = self.guarded(timeout, run)?;
         Ok(exit_code_of(values))
+    }
+
+    /// The function [`Chunk::eval_async`] would run: the source as an expression
+    /// when it parses as one, else as it is.
+    fn expression_or_block(&self, source: &str) -> mlua::Result<Function> {
+        self.chunk(&format!("return {source}"))
+            .into_function()
+            .or_else(|_| self.chunk(source).into_function())
     }
 
     fn chunk<'a>(&self, source: &'a str) -> Chunk<'a> {
@@ -422,7 +439,7 @@ pub(crate) async fn with_timeout<F: Future>(
     // Drop order is the reverse of declaration: `_clear`, then `fut`, then
     // `_end`.
     let _end = EndRun(lua);
-    let mut fut = std::pin::pin!(fut);
+    let mut fut = std::pin::pin!(async_call::owned(lua, fut));
     let _clear = ClearDeadline(deadline);
     match timeout {
         Some(d) => tokio::time::timeout(d, fut.as_mut())
@@ -501,6 +518,7 @@ mod tests {
     /// The interrupt spares mlua's poll loop by its chunk name; an mlua bump
     /// that renames it must fail here, not silently strand drop guards.
     #[test]
+    #[allow(clippy::disallowed_methods)] // No memory cap here.
     fn the_async_poll_loop_has_the_pinned_chunk_name() {
         let lua = Lua::new();
         let seen = Arc::new(Mutex::new(false));

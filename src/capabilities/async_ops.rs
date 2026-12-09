@@ -20,12 +20,13 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use mlua::{Function, Lua, Table, Value};
 use tokio::sync::Semaphore;
 
 use super::{argcheck, raise};
+use crate::async_call;
 use crate::host_memory::{Charge, Meter};
 use crate::runtime::RunError;
 
@@ -94,30 +95,39 @@ fn charge_tasks(lua: &Lua, items: usize, window: usize) -> mlua::Result<Option<C
     Ok(Some(meter.into_charge()))
 }
 
-/// Poll `items` with at most `window` futures alive, creating the next only
-/// when one finishes. `on_result(index, result)` sees results in completion
-/// order; `Break(b)` stops early, dropping (cancelling) everything in flight
-/// and queued. Returns the break value, or `None` once every item finished.
+/// The VM a combinator runs on, and the most futures it keeps alive at once.
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    lua: &'a Lua,
+    size: usize,
+}
+
+/// Poll `items` within `window`, creating the next future only when one
+/// finishes. `on_result(index, result)` sees results in completion order;
+/// `Break(b)` stops early, dropping (cancelling) everything in flight and
+/// queued. Returns the break value, or `None` once every item finished.
 async fn drive<T, F, B>(
     items: Vec<T>,
-    window: usize,
+    window: Window<'_>,
     mut make: impl FnMut(usize, T) -> F,
     mut on_result: impl FnMut(usize, mlua::Result<Value>) -> ControlFlow<B>,
 ) -> Option<B>
 where
     F: Future<Output = mlua::Result<Value>>,
 {
-    let window = window.max(1);
+    let size = window.size.max(1);
     let mut queue = items.into_iter().enumerate();
     let mut pending = FuturesUnordered::new();
     loop {
-        while pending.len() < window {
+        while pending.len() < size {
             let Some((i, item)) = queue.next() else { break };
-            let fut = make(i, item);
-            pending.push(async move { (i, fut.await) });
+            // `map`, not an async block, which would hold the future twice over.
+            pending.push(make(i, item).map(move |result| (i, result)));
         }
         let (i, result) = pending.next().await?;
         if let ControlFlow::Break(b) = on_result(i, result) {
+            // Cancels pending calls; a poll is running, so no GC is.
+            async_call::uncapped(window.lua, || drop(pending));
             return Some(b);
         }
     }
@@ -126,16 +136,16 @@ where
 /// One `map` item. The per-call `limit` is enforced by the caller's window,
 /// so only the global `max_concurrency` permit is taken here.
 async fn map_task(
+    lua: &Lua,
     f: Function,
-    item: Value,
-    index: usize,
+    item_and_index: (Value, usize),
     global: Option<Arc<Semaphore>>,
 ) -> mlua::Result<Value> {
     let _global = match global {
         Some(s) => Some(s.acquire_owned().await.expect("semaphore never closed")),
         None => None,
     };
-    f.call_async::<Value>((item, index)).await
+    async_call::call(lua, &f, item_and_index).await
 }
 
 fn task_list(tasks: &Table) -> mlua::Result<Vec<Function>> {
@@ -143,12 +153,12 @@ fn task_list(tasks: &Table) -> mlua::Result<Vec<Function>> {
 }
 
 /// Run one task, holding a `max_concurrency` permit (if capped) until it settles.
-async fn run_task(f: Function, sem: Option<Arc<Semaphore>>) -> mlua::Result<Value> {
+async fn run_task(lua: &Lua, f: Function, sem: Option<Arc<Semaphore>>) -> mlua::Result<Value> {
     let _permit = match sem {
         Some(s) => Some(s.acquire_owned().await.expect("semaphore never closed")),
         None => None,
     };
-    f.call_async::<Value>(()).await
+    async_call::call(lua, &f, ()).await
 }
 
 /// Concurrency limits shared by every combinator.
@@ -221,8 +231,11 @@ fn all_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua::
             let mut slots = vec![Value::Nil; funcs.len()];
             let failed = drive(
                 funcs,
-                cap,
-                |_, f| run_task(f, sem.clone()),
+                Window {
+                    lua: &lua,
+                    size: cap,
+                },
+                |_, f| run_task(&lua, f, sem.clone()),
                 |i, result| match result {
                     Ok(v) => {
                         slots[i] = v;
@@ -261,8 +274,11 @@ fn settled_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
             let mut kept = Meter::new(&lua);
             let refused = drive(
                 funcs,
-                cap,
-                |_, f| run_task(f, sem.clone()),
+                Window {
+                    lua: &lua,
+                    size: cap,
+                },
+                |_, f| run_task(&lua, f, sem.clone()),
                 |i, result| {
                     let result = result.map_err(|e| fail(&lua, e));
                     match count_message(&mut kept, &result) {
@@ -332,8 +348,11 @@ fn race_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua:
             let _held = charge_tasks(&lua, funcs.len(), cap)?;
             let first = drive(
                 funcs,
-                cap,
-                |_, f| run_task(f, sem.clone()),
+                Window {
+                    lua: &lua,
+                    size: cap,
+                },
+                |_, f| run_task(&lua, f, sem.clone()),
                 |_, result| ControlFlow::Break(result.map_err(|e| fail(&lua, e))),
             )
             .await;
@@ -362,8 +381,11 @@ fn any_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
             let mut kept = Meter::new(&lua);
             let ended_early = drive(
                 funcs,
-                cap,
-                |_, f| run_task(f, sem.clone()),
+                Window {
+                    lua: &lua,
+                    size: cap,
+                },
+                |_, f| run_task(&lua, f, sem.clone()),
                 |_, result| match result {
                     Ok(value) => ControlFlow::Break(Ok(value)),
                     Err(e) => {
@@ -512,8 +534,8 @@ async fn run_map(
     let mut slots: Vec<Option<Value>> = vec![None; items.len()];
     let failed = drive(
         items,
-        window,
-        |i, item| map_task(func.clone(), item, i + 1, limits.sem.clone()),
+        Window { lua, size: window },
+        |i, item| map_task(lua, func.clone(), (item, i + 1), limits.sem.clone()),
         |i, result| match result {
             Ok(v) => {
                 slots[i] = Some(v);

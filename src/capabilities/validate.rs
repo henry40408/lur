@@ -22,6 +22,7 @@ use mlua::{Error, Function, Lua, Table, UserData, Value};
 
 use super::null;
 use super::raise;
+use crate::async_call;
 use crate::runtime::{DeadlinePoll, RunError};
 
 const MAX_DEPTH: usize = 64;
@@ -398,7 +399,7 @@ async fn check_func(
     value: Value,
     path: &str,
 ) -> mlua::Result<Option<Value>> {
-    match f.call_async::<Value>(value).await {
+    match async_call::call::<Value>(cx.lua, f, value).await {
         Ok(v) => Ok(Some(v)),
         Err(e) => match validator_message(&e) {
             Ok(message) => {

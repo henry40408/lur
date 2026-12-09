@@ -7,6 +7,7 @@
 use lur::runtime::Runtime;
 
 /// `out` from `snippet` on a plain sandboxed Luau VM.
+#[allow(clippy::disallowed_methods)] // Calls mlua itself, with no memory cap.
 fn builtin(snippet: &str) -> String {
     let lua = mlua::Lua::new();
     lua.sandbox(true).expect("sandbox");
@@ -53,6 +54,57 @@ fn argument_errors_match() {
             "{SHOW}\nlocal out = show(pcall(function() return {call} end))"
         ));
     }
+}
+
+#[test]
+fn closing_a_coroutine_matches() {
+    same(&format!(
+        "{SHOW}\n\
+         local log = {{}}\n\
+         local function note(f) table.insert(log, show(pcall(f))) end\n\
+         note(function() return coroutine.close() end)\n\
+         note(function() return coroutine.close(1) end)\n\
+         note(function() return coroutine.close(coroutine.running()) end)\n\
+         local parent = coroutine.running()\n\
+         coroutine.resume(coroutine.create(function() note(function() return coroutine.close(parent) end) end))\n\
+         local fresh = coroutine.create(print)\n\
+         local done = coroutine.create(function() end) coroutine.resume(done)\n\
+         local parked = coroutine.create(coroutine.yield) coroutine.resume(parked, 'x')\n\
+         local failed = coroutine.create(function() error('boom') end) coroutine.resume(failed)\n\
+         local silent = coroutine.create(function() error() end) coroutine.resume(silent)\n\
+         for _, co in {{ fresh, done, parked, failed, silent }} do\n\
+           note(function() return coroutine.close(co) end)\n\
+           table.insert(log, coroutine.status(co))\n\
+           note(function() return coroutine.close(co) end)\n\
+         end\n\
+         local out = table.concat(log, '\\n')"
+    ));
+}
+
+#[test]
+fn debug_info_on_another_coroutine_matches() {
+    same(&format!(
+        "{SHOW}\n\
+         local log = {{}}\n\
+         local function note(f) table.insert(log, show(pcall(f))) end\n\
+         local body = function(a, ...) coroutine.yield() end\n\
+         local co = coroutine.create(body) coroutine.resume(co)\n\
+         note(function() return debug.info(co, 1, 'sln') end)\n\
+         note(function() return debug.info(co, 1, 'a') end)\n\
+         note(function() return debug.info(co, 1, 'f') == body end)\n\
+         note(function() return debug.info(co, 9, 's') end)\n\
+         note(function() return debug.info(co, -1, 's') end)\n\
+         note(function() return debug.info(co, 'f') end)\n\
+         note(function() return debug.info(co, print, 's') end)\n\
+         note(function() return debug.info(co, 1) end)\n\
+         note(function() return debug.info(co, 1, 'ss') end)\n\
+         note(function() return debug.info(co, 1, 'fz') end)\n\
+         note(function() return debug.info(coroutine.running(), 1, 's') end)\n\
+         note(function() return debug.info(1, 's') end)\n\
+         note(function() return debug.info(print, 'n') end)\n\
+         note(function() return debug.info() end)\n\
+         local out = table.concat(log, '\\n')"
+    ));
 }
 
 #[test]
