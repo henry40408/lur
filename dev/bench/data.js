@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796823882700,
+  "lastUpdate": 1796826575052,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12797,6 +12797,126 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 102161869,
             "range": "± 1461843",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9a72e6a6b2b5937cc05ff058742f9bec51e66ffc",
+          "message": "fix(coroutine)!: refuse a lur call that waits inside a coroutine, and a task's thread (#297)\n\n* fix(coroutine)!: refuse a lur call that waits inside a coroutine, and a task's thread\n\nInside a coroutine made by `coroutine.create` or `coroutine.wrap`, a lur call\nthat has to wait (a sleep, I/O, a combinator, `lur.db.tx`, a `fetch` that\nwaits) got mlua's pending marker back as its result and the rest of the call\nnever ran: `lur.db.tx` did not run its body, and `lur.state.fetch` with a\nloader that waits returned a light userdata and left its key parked.\n\nThe replaced `coroutine.resume`/`wrap` now see that marker right after the\nresume, cancel the call (reset the coroutine, then one collection so the\nfuture and what it holds are dropped, both with the memory cap lifted) and fail\nthe resume with \"a lur call that waits cannot run inside a coroutine ...\".\n\nA `lur.async` task's coroutine, parked on a call, can no longer be driven by a\nsibling task: `coroutine.resume` refuses it (checked once the script has\ncalled `coroutine.running()`, the only way to hold a task's thread, so a loop\nthat only resumes pays one atomic read) and `coroutine.close` always refuses\nit. Before, a resume hung until the time limit and a close failed the run with\n\"coroutine is non-resumable\". `coroutine.running` is replaced for that.\n\nBreaking: forwarding the pending marker by hand with `coroutine.yield` no\nlonger works. That was undocumented mlua behaviour. Three single-flight tests\nthat relied on parking a leader in a coroutine are rewritten or removed.\n\nBenchmarks against main, 5 interleaved rounds: `coroutine_resume_10k` +0.6%,\n`coroutine_wrap_generator_10k` +0.8%, everything else within +3.3% (noise).\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n* fix(coroutine)!: refuse a lur call that waits inside a coroutine, and a task's thread\n\nInside a coroutine made by `coroutine.create` or `coroutine.wrap`, a lur call\nthat has to wait (a sleep, I/O, a combinator, `lur.db.tx`, a `fetch` that\nwaits) got mlua's pending marker back as its result and the rest of the call\nnever ran: `lur.db.tx` did not run its body, and `lur.state.fetch` with a\nloader that waits returned a light userdata and left its key parked.\n\nThe replaced `coroutine.resume`/`wrap` now see that marker right after the\nresume, cancel the call (reset the coroutine, then one collection so the\nfuture and what it holds are dropped, both with the memory cap lifted) and fail\nthe resume with \"a lur call that waits cannot run inside a coroutine ...\".\n\nA `lur.async` task's coroutine, parked on a call, can no longer be driven by a\nsibling task: `coroutine.resume` refuses it (checked once the script has\ncalled `coroutine.running()`, the only way to hold a task's thread, so a loop\nthat only resumes pays one atomic read) and `coroutine.close` always refuses\nit. Before, a resume hung until the time limit and a close failed the run with\n\"coroutine is non-resumable\". `coroutine.running` is replaced for that.\n\nBreaking: forwarding the pending marker by hand with `coroutine.yield` no\nlonger works. That was undocumented mlua behaviour. Three single-flight tests\nthat relied on parking a leader in a coroutine are rewritten or removed.\n\nBenchmarks against main, 5 interleaved rounds: `coroutine_resume_10k` +0.6%,\n`coroutine_wrap_generator_10k` +0.8%, everything else within +3.3% (noise).\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n* docs(coroutine): state the refusal's cost measured on mlua 0.12.3\n\nRe-measured against main after the mlua 0.12.3 / Luau 748 bump:\ncoroutine_resume_10k +2.7%, coroutine_wrap_generator_10k +1.2%, the\nrest within +4.0% (noise). All under the 5% limit.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n---------\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T22:24:20+08:00",
+          "tree_id": "ead63f122792e21e763d307ba2d8d6bc078c3ce5",
+          "url": "https://github.com/henry40408/lur/commit/9a72e6a6b2b5937cc05ff058742f9bec51e66ffc"
+        },
+        "date": 1796826574466,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 409522,
+            "range": "± 15354",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 6276,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 195816,
+            "range": "± 20925",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21399557,
+            "range": "± 252300",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3527974,
+            "range": "± 43986",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1959169,
+            "range": "± 38781",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1990461,
+            "range": "± 22344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2186783,
+            "range": "± 47423",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1350142,
+            "range": "± 20060",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1550242,
+            "range": "± 30963",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 12211,
+            "range": "± 121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12453,
+            "range": "± 99",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16840,
+            "range": "± 264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 308102,
+            "range": "± 7273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1320723,
+            "range": "± 43008",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 107823328,
+            "range": "± 1760854",
             "unit": "ns/iter"
           }
         ]
