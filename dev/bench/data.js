@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796823278642,
+  "lastUpdate": 1796823882700,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12677,6 +12677,126 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 101924901,
             "range": "± 1706625",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "80657c4f28d8cee1e7c78c52f094701fbf2bb59f",
+          "message": "chore(deps): ignore serde_json advisories until the fix clears cooldown (#295)\n\nserde_json 1.0.154 is affected by RUSTSEC-2026-0649, 0650 and 0659. The\nfix, 1.0.157, was published 2026-12-07 03:08 UTC and is still inside the\n168-hour dependency cooldown, so it is not adopted yet.\n\nOnly RUSTSEC-2026-0650 is reachable (lur.json.decode and res.json()\nparse untrusted text into Value). The ignore silences the check only;\nthe exposure stays until serde_json is upgraded. Tracked in #294.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T21:39:37+08:00",
+          "tree_id": "10832b2ca881ef034ecf659481b37f7f1b4da2de",
+          "url": "https://github.com/henry40408/lur/commit/80657c4f28d8cee1e7c78c52f094701fbf2bb59f"
+        },
+        "date": 1796823880855,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 398324,
+            "range": "± 7105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5989,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 192800,
+            "range": "± 3876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20823446,
+            "range": "± 149624",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3514886,
+            "range": "± 12408",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1977528,
+            "range": "± 8430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2023170,
+            "range": "± 11712",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2174007,
+            "range": "± 30099",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1280032,
+            "range": "± 23944",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1462280,
+            "range": "± 18269",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11516,
+            "range": "± 69",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12062,
+            "range": "± 121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16170,
+            "range": "± 291",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 304378,
+            "range": "± 11687",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1296256,
+            "range": "± 36040",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 102161869,
+            "range": "± 1461843",
             "unit": "ns/iter"
           }
         ]
