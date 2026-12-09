@@ -42,7 +42,7 @@ One binary, two modes, one shared core:
 | `src/stdin.rs` | Standard input behind one buffer, with a deadline for each read. |
 | `src/runtime.rs` | `build_lua`, one-shot `Runtime`, `RuntimeConfig`, `RunError`, timeout machinery. |
 | `src/async_call.rs` | Every asynchronous call into Luau, [safe at the memory cap](#calls-at-the-memory-cap). |
-| `src/coroutine_cap.rs` | Luau's builtins that [allocate on another coroutine](#other-coroutines-at-the-memory-cap) (`coroutine.close`, `debug.info`), made safe at the memory cap; uses `unsafe`. |
+| `src/coroutine_cap.rs` | Luau's builtins that [allocate on another coroutine](#other-coroutines-at-the-memory-cap) (`coroutine.close`, `debug.info`), made safe at the memory cap; `coroutine.close` also refuses a task's coroutine that waits for a call; uses `unsafe`. |
 | `src/host_memory.rs` | Per-VM budget for memory native code holds outside the Luau heap: `Meter`, `Charge`. |
 | `src/serve.rs` | Server mode: VM `Pool`, `Router`, dispatch, cron, graceful shutdown. |
 | `src/client_io.rs` | *serve*: time limits on a client that stops sending a body or taking a response. |
@@ -61,7 +61,7 @@ One binary, two modes, one shared core:
 | `src/capabilities/validate.rs` | `lur.validate`: schema nodes (opaque userdata), `parse`/`try`, issue collection; pure compute. |
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
-| `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap` re-done as Luau C functions that count resume depth for `fetch` single-flight; uses `unsafe`. |
+| `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap`/`running` re-done as Luau C functions: they [cancel a call that waits inside a coroutine](#lurstate) with an error and count resume depth for `fetch` single-flight; uses `unsafe`. |
 | `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
 | `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
@@ -79,7 +79,7 @@ Both modes build VMs via [`runtime::build_lua`](src/runtime.rs). Order is load-b
    `lur.json.encode = ...` would succeed and persist on a pooled VM. Capabilities must not
    keep mutable state in a lur-visible table; per-request results are created later and stay
    mutable. `every_lur_table_is_deeply_frozen` walks the tree so a new unfrozen table fails CI.
-   `lur.state`'s install also replaces `coroutine.resume` and `coroutine.wrap` (see
+   `lur.state`'s install also replaces `coroutine.resume`, `wrap` and `running` (see
    [`lur.state`](#lurstate)), and `coroutine_cap::install`, right after, replaces
    `coroutine.close` and `debug.info` (see
    [below](#other-coroutines-at-the-memory-cap)); both only work before the freeze.
@@ -201,20 +201,24 @@ guarantees nothing, and costs a full GC per failed call), and a larger cap for t
 
 Outside a protected call on it, no coroutine but the running one can raise an error. A refused
 allocation there fails an assertion that release builds keep, and the process dies. Besides the
-dropped calls above, three paths can allocate that way;
-[`coroutine_cap`](src/coroutine_cap.rs) covers them:
+dropped calls above, four paths can allocate that way;
+[`coroutine_cap`](src/coroutine_cap.rs) and `state/resume.rs` cover them:
 
 | Path | Handling |
 |---|---|
 | `coroutine.close` resets the coroutine | Replaced: runs Luau's own with the cap lifted, once its arguments are known to be accepted. |
 | `debug.info(co, ...)` reserves a stack slot on `co` | Replaced: reserves it first, protected and under the cap; if refused, the caller gets the memory error. |
 | A resume nested too deeply stores `"C stack overflow"` on the coroutine | The string is held from the start, so Luau, which interns strings, allocates none. |
+| `coroutine.resume` cancels a coroutine that waits for a lur call (reset, then a collection) | Both run with the cap lifted, as a dropped call does. |
 
 Lifting the cap for `close` leaves the heap no larger: a reset only shrinks, holding both
 sizes (about 1 KB more) for a moment. `debug.info` could grow it, one coroutine's stack at a
 time, which is why it does not lift the cap. So it also reports the memory error for a
 coroutine whose top frame already holds a million values, where Luau's own would not.
 A Luau upgrade has to look for new paths (the version test in `state/resume.rs`).
+The cancel runs the garbage collection that drops futures, so no future Lua can reach may
+lock the VM or call `async_call::uncapped`/`owned` in its `Drop`: during a collection the
+first panics and the second is forbidden.
 
 #### Blocking calls on the standard streams
 
@@ -612,13 +616,13 @@ Invariants:
   panic — by its `LeadGuard` (matching the flight id, so a stale guard cannot remove a
   successor's flight). This relies on cancellation dropping host futures promptly; see
   [Two-layer timeout](#two-layer-timeout).
-- **No flight outlives its run.** A leader can also be parked in a coroutine the script
-  suspended and kept (e.g. in an app.lua upvalue), where nothing polls or drops it. Each
+- **No flight outlives its run.** A leader can also be left where nothing polls or drops it
+  (a thread an error killed inside mlua's poll loop, an `AsyncThread` that is garbage). Each
   flight records its VM (`VmLeads`, a per-VM count), and `with_timeout` calls
   `state::end_run` after every run on every ending, removing whatever that VM still leads.
   A VM runs one request or cron job at a time, so anything left is orphaned. With no flights
   led (the usual case) this is one atomic load. `end_run` is the backstop: the next rule
-  removes almost every parked leader long before.
+  removes a leader in a coroutine of the script's own long before.
 - **No Lua value crosses VMs.** Outcomes are `Prim` or `mlua::Error` (its text, as an
   error raised in another VM would be); each waiter builds its own Lua values.
 - **No lock is held while waiting or while the loader runs**; waiters await the channel
@@ -629,16 +633,38 @@ Invariants:
   keys or VMs), returns `Inline`: the loader runs without single-flight, like the pre-
   single-flight `fetch`. `WaitGuard` removes the edges on every exit.
 - **No run waits on a leader it parked itself.** `state::install` replaces
-  `coroutine.resume` and `coroutine.wrap` (before `sandbox(true)` freezes `coroutine`) with
-  C functions (`state/resume.rs`) identical to Luau's (bar debugger breakpoints) except
-  that they count the Lua-level resumes running on the VM (`VmLeads::depth`). A flight
-  records that depth when it starts.
-  Resumes nest on the host stack (a coroutine awaiting a host call yields mlua's pending
-  sentinel to whoever resumed it), so when the resume at depth `d` returns, however, every
-  flight the VM started at depth `>= d` is in a coroutine nobody runs: it is removed,
-  handing off. A leader is therefore waited on only while it can still run (a sibling task resuming
-  another task's own thread is an mlua hazard that hangs with or without `lur.state`); a leader
-  at depth 0 is the run's top level or a `lur.async` task, which the run is polling. The
+  `coroutine.resume`, `wrap` and `running` (before `sandbox(true)` freezes `coroutine`) with
+  C functions (`state/resume.rs`) identical to Luau's (bar debugger breakpoints and the
+  two refusals below) except that they count the Lua-level resumes running on the VM
+  (`VmLeads::depth`). A flight records that depth when it starts.
+  A call that waits cannot be left in a coroutine the script made: mlua polls a host
+  future from the VM's one poller, and in a coroutine from `coroutine.create`/`wrap`
+  nothing does, so the call yields mlua's pending marker (a light userdata) to the script
+  and the rest of it never runs. The resume that gets the marker cancels the call: it
+  resets the coroutine and collects garbage (so the future the call made, and a leader's
+  `LeadGuard` with it, drops then), then fails with "a lur call that waits cannot run inside
+  a coroutine…". One collection frees one level only: a call inside a `lur.async` task below
+  the coroutine drops at a later collection, as everywhere else. A `wrap` function raises
+  that message. A `fetch` that has to wait for another caller's loader (a sibling task, or
+  another VM) fails the same way, so whether a call waits can depend on other traffic. The marker is recognised by its
+  shape and then by the wrapper frame it yielded from (`coroutine_cap::awaits_host_call`:
+  mlua's async wrapper has the chunk name `=__mlua_async_poll`), so a plain yielded value
+  costs one comparison.
+  The poller's own tasks are protected too: a `lur.async` task's thread, parked on a call,
+  is refused by `coroutine.resume` and `coroutine.close`. Another task resuming it would
+  steal the call's completion (the resume hangs to the time limit), and closing it would
+  fail the run with "coroutine is non-resumable". The marker cannot find these: mlua pops
+  it off the thread's stack once it has polled it, so the frame check is the test. The
+  frame check made a loop that only resumes 12 to 17% slower, so `resume` makes it only
+  after the script has called `coroutine.running()`, the one way it can hold a task's
+  thread (`state::install` replaces that function too, as `corunning` plus a per-VM flag
+  that is set once and never cleared). `close` always checks. Not covered: a task whose
+  thread stopped on its own `coroutine.yield()` has the task's frame on top, not the poll
+  loop's, so a sibling's resume of it is not refused up front and fails with another error.
+  When the resume at depth `d` returns, every flight the VM started at depth `>= d` is in
+  a coroutine nobody runs: it is removed, handing off, before the cancel. A leader is
+  therefore waited on only while it can still run; a leader at depth 0 is the run's top
+  level or a `lur.async` task, which the run is polling. The
   cost is one atomic load per resume while the VM leads nothing inside a coroutine. The
   one leader left is on a thread an error killed inside mlua's poll loop (a memory error or
   the deadline) or an `AsyncThread` dropped during GC (garbage, its guard dropped at the
@@ -690,15 +716,24 @@ Invariants:
     old value.
   - Re-entry runs inline instead of raising, because raising would have broken loaders that
     worked.
-  - Replacing `coroutine.resume`/`wrap` exists because a run can fetch a key whose leader it
-    parked itself: waiting would wait on itself, forever without a timeout and, in serve, for
-    every later caller of the key (`end_run` never comes). It uses no hidden mlua API
-    (`Lua::poll_pending()`): any return of the resume counts.
-  - Accepted consequence: a script-level scheduler that resumes a coroutine and forwards the
-    pending sentinel with its own `coroutine.yield` loses single-flight for that key (the
-    leader is removed at the resume and a concurrent caller loads too: a duplicate load, never
-    a deadlock; the late `finish` only stores, CAS on version 0). Forwarding the sentinel is
-    undocumented mlua behaviour.
+  - Replacing `coroutine.resume`/`wrap` exists because a call that waits, run in a coroutine
+    the script made, never finished: `lur.db.tx` did not run its body and `fetch` with a loader
+    that waits returned a userdata and left a leader parked. Waiting on that leader would wait
+    on itself, forever without a timeout and, in serve, for every later caller of the key
+    (`end_run` never comes). Cancelling the call with an error ends all of it, and a script
+    sees what went wrong. The same functions refuse to touch a task's parked thread, which a
+    sibling task could resume (a hang) or close (a failed run).
+  - Accepted break: a script-level scheduler that resumed a coroutine and forwarded the
+    pending marker with its own `coroutine.yield` (so the call completed later) no longer
+    works; the resume fails at once. That relied on mlua behaviour it does not document.
+  - The cancel collects garbage once (a full collection, on this error path only) so that what
+    the call holds is free when the resume returns, not at the next cycle: a `lur.db.tx` that
+    never ran its body would otherwise keep its SQLite write lock until then.
+  - `coroutine.status` is not refused (it only reads; a parked task still reports
+    `suspended`). Rejected: finishing the call by polling it from inside the resume, which
+    would make a coroutine a second kind of task next to `lur.async`'s.
+  - `state/resume.rs` now also depends on mlua: the wrapper's chunk name and the light
+    userdata marker. The version test pins `mlua` with `luau0-src` and `mlua-sys`.
   - The replacements are Luau's `lcorolib.cpp` functions (`coresumey`/`auxresume`/`auxwrapy`)
     over the public C API in `state/resume.rs`, which needs `unsafe`; `tests/coroutine.rs`
     compares error messages, `luaL_where` prefixes, `debug.info` names and tracebacks with the
@@ -713,6 +748,12 @@ Invariants:
     +1.5 to +4.8%, `coroutine_wrap_generator_10k` +4.4 to +6.1%, `vm_cold_start` −0.6 to
     +2.7%, `async_*` −2.8 to +0.8%, `state_fetch_*` −0.2/+2.6% (noise: the hit path did not
     change).
+  - Cost of refusing a wait inside a coroutine, over that replacement (interleaved medians of 5
+    rounds): `coroutine_resume_10k` +0.6%, `coroutine_wrap_generator_10k` +0.8%, everything
+    else within +3.3% (noise). The first version looked at the parked frame on every resume of
+    a suspended coroutine and cost +12 to +17%; now the frame is looked at only after the
+    script has called `coroutine.running()`, and after a resume only when the coroutine
+    yielded exactly one light userdata (one `lua_type` call).
   - Gap: a memory error inside mlua's poll loop kills a leader's thread with its guard still on
     the stack, dropped only at a GC a waiting-only VM may never start. A same-VM waiter
     therefore runs a full GC every second (`wait_same_vm`) until it hands off, even while a

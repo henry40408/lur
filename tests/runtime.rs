@@ -140,6 +140,12 @@ fn closing_a_coroutine_works_at_the_memory_cap() {
 }
 
 #[test]
+fn cancelling_a_coroutine_that_waits_for_a_call_works_at_the_memory_cap() {
+    run_at_the_memory_cap("local ok, why = wait_grown() assert(not ok and why == WAIT_MESSAGE)")
+        .expect("the coroutine is cancelled");
+}
+
+#[test]
 fn debug_info_on_a_full_coroutine_runs_out_of_memory_at_the_cap() {
     let err = run_at_the_memory_cap("inspect_full()").expect_err("a reservation is refused");
     assert!(matches!(err, RunError::OutOfMemory), "{err:?}");

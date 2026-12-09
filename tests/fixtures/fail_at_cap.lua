@@ -68,6 +68,23 @@ local function close_grown()
   return coroutine.close(co)
 end
 
+-- What the resume reports when the coroutine waits for a host call: it is cancelled.
+-- Held in the chunk, so comparing with it allocates nothing at the cap.
+local WAIT_MESSAGE =
+  "a lur call that waits cannot run inside a coroutine made by coroutine.create or coroutine.wrap; call it from the script or a lur.async task"
+
+-- Resumes a coroutine, grown deep, that waits for a host call once the cap is used
+-- up. Returns the resume's results.
+local function wait_grown()
+  local co = coroutine.create(function()
+    deep(0, function()
+      fill()
+      lur.async.sleep(10)
+    end)
+  end)
+  return coroutine.resume(co)
+end
+
 local function grow_stack(...)
   return grow_stack(1, ...)
 end
