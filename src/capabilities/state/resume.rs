@@ -75,9 +75,10 @@
 //!   (main), two independent runs: `coroutine_resume_10k` +1.5 to +4.8%,
 //!   `coroutine_wrap_generator_10k` +4.4 to +6.1%, `vm_cold_start` -0.6 to +2.7%,
 //!   `async_*` -2.8 to +0.8%, `state_fetch_*` -0.2/+2.6% (noise: the hit path did not
-//!   change). Refusing a wait inside a coroutine added, over that (5 rounds):
-//!   `coroutine_resume_10k` +0.6%, `coroutine_wrap_generator_10k` +0.8%, the rest within
-//!   +3.3% (noise); looking at the parked frame on every resume had cost +12 to +17%.
+//!   change). Refusing a wait inside a coroutine added, over that (6 rounds, against main
+//!   on mlua 0.12.3 / Luau 748): `coroutine_resume_10k` +2.7%, `coroutine_wrap_generator_10k`
+//!   +1.2%, the rest within +4.0% (noise, 5 rounds); looking at the parked frame on every
+//!   resume had cost +12 to +17%.
 
 #![allow(unsafe_code)]
 

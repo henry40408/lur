@@ -748,9 +748,10 @@ Invariants:
     +1.5 to +4.8%, `coroutine_wrap_generator_10k` +4.4 to +6.1%, `vm_cold_start` −0.6 to
     +2.7%, `async_*` −2.8 to +0.8%, `state_fetch_*` −0.2/+2.6% (noise: the hit path did not
     change).
-  - Cost of refusing a wait inside a coroutine, over that replacement (interleaved medians of 5
-    rounds): `coroutine_resume_10k` +0.6%, `coroutine_wrap_generator_10k` +0.8%, everything
-    else within +3.3% (noise). The first version looked at the parked frame on every resume of
+  - Cost of refusing a wait inside a coroutine, over that replacement (interleaved medians of 6
+    rounds, against main on mlua 0.12.3 / Luau 748): `coroutine_resume_10k` +2.7%,
+    `coroutine_wrap_generator_10k` +1.2%, everything else within +4.0% (noise, 5 rounds). The
+    first version looked at the parked frame on every resume of
     a suspended coroutine and cost +12 to +17%; now the frame is looked at only after the
     script has called `coroutine.running()`, and after a resume only when the coroutine
     yielded exactly one light userdata (one `lua_type` call).
