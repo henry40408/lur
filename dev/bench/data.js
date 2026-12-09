@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796818426912,
+  "lastUpdate": 1796823278642,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12557,6 +12557,126 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 80806190,
             "range": "± 1570199",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d24a1f84c83d18f1d7516ad8faf5c44ba501a63c",
+          "message": "chore(deps): bump mlua to 0.12.3 (Luau 740 -> 748) (#293)\n\nmlua 0.12.3 pulls mlua-sys 0.14.0 and luau0-src 0.24.1+luau748 (plus the\nnew maybe-dangling 0.1.2).\n\nThe version guard in resume.rs asked for a manual check of everything\nthat copies or relies on Luau internals. Done against the 740 and 748\nsources:\n\n- lcorolib.cpp: the flag-off paths (auxresume, coresumey, auxwrapy,\n  cowrap, coclose) are identical. The only change is the flag rename\n  DebugLuauCoroutineFinally -> LuauCoroutineFinally; it is still off by\n  default and the new finalizer code sits behind it.\n- LUAI_MAXCSTACK: mlua-sys 0.14.0 still sets 1000000, matching\n  MAX_CSTACK.\n- MAX_STACK_SIZE, resume_error, lua_resetthread and the debug.info stack\n  check are unchanged, so coroutine_cap's assumptions hold.\n- Flags that were off in 740 and are always on in 748 (fast pcall, ...)\n  do not touch the resume/wrap paths.\n\nUpdate the guard test to the new versions and the header comment to the\nnew flag name.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T21:27:13+08:00",
+          "tree_id": "f93dc3bf16593c685aed636e0d691c3703d1e7d1",
+          "url": "https://github.com/henry40408/lur/commit/d24a1f84c83d18f1d7516ad8faf5c44ba501a63c"
+        },
+        "date": 1796823277880,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 352243,
+            "range": "± 7664",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5101,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 440488,
+            "range": "± 3239",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21741274,
+            "range": "± 159174",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3331010,
+            "range": "± 28714",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 2010023,
+            "range": "± 27731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1969729,
+            "range": "± 54370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2133572,
+            "range": "± 37429",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1750997,
+            "range": "± 17296",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 2212741,
+            "range": "± 15812",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11475,
+            "range": "± 288",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12170,
+            "range": "± 963",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 17536,
+            "range": "± 146",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 526047,
+            "range": "± 3902",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1132417,
+            "range": "± 13494",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 101924901,
+            "range": "± 1706625",
             "unit": "ns/iter"
           }
         ]
