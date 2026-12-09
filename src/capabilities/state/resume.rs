@@ -13,7 +13,8 @@
 //! usual case) that is one atomic load.
 //!
 //! The two functions are Luau's own (`lcorolib.cpp`, `coresumey`/`auxwrapy`
-//! with `DebugLuauCoroutineFinally` off, as in release builds) re-done over
+//! with `LuauCoroutineFinally` off, its default; `DebugLuauCoroutineFinally`
+//! before Luau 748) re-done over
 //! the public C API plus the depth bookkeeping, so error messages, error
 //! values, `luaL_where` positions and stack frames match the builtins. A Lua
 //! wrapper doubled the cost of a resume and added frames to tracebacks; an
@@ -289,11 +290,13 @@ mod tests {
     /// `MAX_CSTACK` against `mlua-sys`'s vendored build (`set_max_cstack_size`) and the
     /// header of this file, re-check what `src/coroutine_cap.rs` relies on (`coclose`,
     /// `db_info`, `resume_error`, `MAX_STACK_SIZE`, and which code allocates on another
-    /// thread unprotected), then update the versions below. `tests/coroutine.rs` still
-    /// has to pass: it diffs both modules against the builtins.
+    /// thread unprotected), and whether `LuauCoroutineFinally` is still off by default
+    /// (Luau drops a flag once it is on for good, which changes the paths copied here),
+    /// then update the versions below. `tests/coroutine.rs` still has to pass: it diffs
+    /// both modules against the builtins.
     #[test]
     fn luau_and_mlua_sys_versions_are_the_ones_resume_was_checked_against() {
-        assert_eq!(locked("luau0-src"), "0.22.0+luau740");
-        assert_eq!(locked("mlua-sys"), "0.13.0");
+        assert_eq!(locked("luau0-src"), "0.24.1+luau748");
+        assert_eq!(locked("mlua-sys"), "0.14.0");
     }
 }
