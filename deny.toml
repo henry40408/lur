@@ -20,6 +20,15 @@ ignore = [
     # 2026-12-02 16:29 UTC), is inside our 7-day dependency cooldown; drop this once
     # the cooldown clears. Tracked in issue #281.
     "pin-project-lite@0.2.17",
+    # serde_json 1.0.154 is affected by three advisories fixed in 1.0.157 (published
+    # 2026-12-07 03:08 UTC, inside our 7-day dependency cooldown). Only 0650 is
+    # reachable: `lur.json.decode` and `res.json()` parse untrusted text into `Value`.
+    # 0649 needs `RawValue` and 0659 needs a typed `bool`-keyed map; lur uses neither.
+    # Drop these and upgrade once the cooldown clears (2026-12-14 03:08 UTC). Tracked
+    # in issue #294.
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0659",
 ]
 
 [licenses]
