@@ -803,7 +803,7 @@ Key/value store on the `--db` backend; string keys, raw-byte values.
 | `delete(key)` | | |
 | `add(key, value)` | bool | atomic set-if-absent |
 | `cas(key, expected, new)` | bool | atomic; `nil` expected = must be absent, `nil` new = delete; counters (`incr`/`decr`) are stored as integers, so `cas` never matches them |
-| `incr` / `decr(key, n?)` | integer | atomic counters, start from 0, step 1 |
+| `incr` / `decr(key, n?)` | integer | atomic counters, start from 0, step 1; a result outside the 64-bit integer range raises and leaves the counter unchanged |
 | `update(key, fn)` | | atomic read-modify-write; return `nil` to delete |
 | `expire(key, ms)` | bool | sets an expiry on a live key |
 | `ttl(key)` | `ms, exists` | see [Expiry](#expiry) |
@@ -830,6 +830,13 @@ assert(lur.kv.cas("once", "first", "nope")  == false)
 assert(lur.kv.incr("hits")    == 1)
 assert(lur.kv.incr("hits", 4) == 5)
 assert(lur.kv.decr("hits", 2) == 3)
+
+-- a counter never wraps or turns into a float: a step past the 64-bit
+-- integer range raises, and the counter keeps its value
+lur.kv.incr("big", 2^62)
+local ok, err = pcall(function() return lur.kv.incr("big", 2^62) end)
+assert(not ok and tostring(err):find("would overflow", 1, true))
+assert(lur.kv.get("big") == "4611686018427387904")
 
 -- update: return the new value, or nil to delete
 lur.kv.update("counter", function(cur)
@@ -932,7 +939,12 @@ assert(ok or err ~= nil)
 - `map` options: `opts.limit` (integer >= 1) caps that call's in-flight tasks;
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
-- `--max-concurrency` caps in-flight tasks per VM.
+- `--max-concurrency` caps the tasks running at once per VM. A task that calls `all`, `map` or
+  another combinator gives up its slot while it waits for that call's tasks and takes one again
+  before it runs on, so a call nested in a task no longer waits for a slot that its own caller
+  holds. A task that waits on anything else keeps its slot, such as for a `sleep` or I/O, so
+  tasks that wait for one another that way can still use up every slot: for example, followers
+  of a `fetch` whose `fn` needs a slot, or tasks waiting for a `lur.db.tx` lock.
 - `settled` holds failed tasks' error messages until every task has ended. If they go over
   the memory limit, the call raises and the tasks still running are cancelled.
 - Errors from tasks: a `lur.validate` or `lur.serve.abort` table reaches `pcall` around

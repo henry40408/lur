@@ -173,7 +173,7 @@ struct CommonFlags {
     #[arg(long = "db", value_name = "PATH|URL")]
     db: Option<PathBuf>,
 
-    /// Cap on concurrently in-flight lur.async.* tasks per VM (unbounded if omitted).
+    /// Cap on concurrently running lur.async.* tasks per VM (unbounded if omitted).
     #[arg(long = "max-concurrency", value_name = "N", value_parser = parse_max_concurrency)]
     max_concurrency: Option<usize>,
 

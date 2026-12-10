@@ -64,6 +64,37 @@ fn async_race_small(c: &mut Criterion) {
     });
 }
 
+/// A runtime whose `lur.async` tasks share `max_concurrency` permits.
+fn capped_runtime(max_concurrency: usize) -> Runtime {
+    Runtime::with_config(RuntimeConfig {
+        max_concurrency: Some(max_concurrency),
+        ..Default::default()
+    })
+    .expect("runtime builds")
+}
+
+/// Many small `lur.async.all` calls under `--max-concurrency`: what each task
+/// pays for holding a permit.
+fn async_all_small_capped(c: &mut Criterion) {
+    let rt = capped_runtime(4);
+    let src = "local f = function() return 1 end \
+               local n = 0 for _ = 1, 1000 do n = n + #lur.async.all({ f, f }) end return n";
+    c.bench_function("async_all_small_capped_x1000", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
+/// Tasks that wait for tasks of their own under `--max-concurrency`.
+fn async_all_nested_capped(c: &mut Criterion) {
+    let rt = capped_runtime(2);
+    let src = "local f = function() return 1 end \
+               local g = function() return #lur.async.all({ f, f }) end \
+               local n = 0 for _ = 1, 1000 do n = n + #lur.async.all({ g, g }) end return n";
+    c.bench_function("async_all_nested_capped_x1000", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
 /// `lur.state.fetch` on a cached key: the hit path, which must not pay for
 /// single-flight.
 fn state_fetch_hit(c: &mut Criterion) {
@@ -89,6 +120,21 @@ fn state_fetch_concurrent_miss(c: &mut Criterion) {
                local t = {} for i = 1, 16 do t[i] = f end \
                return #lur.async.all(t)";
     c.bench_function("state_fetch_concurrent_miss_x16", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
+/// `lur.kv.incr` on a `SQLite` counter: the upsert every rate limiter pays per request.
+fn kv_incr(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let rt = Runtime::with_config(RuntimeConfig {
+        db_path: Some(dir.path().join("bench.db")),
+        ..Default::default()
+    })
+    .expect("runtime builds");
+    let src = "local n = 0 for _ = 1, 100 do n = lur.kv.incr('hits', 1, { ttl_ms = 3600000 }) end \
+               return n";
+    c.bench_function("kv_incr_x100", |b| {
         b.iter(|| rt.run(black_box(src)).unwrap());
     });
 }
@@ -178,8 +224,11 @@ criterion_group!(
     async_map_limit,
     async_all_small,
     async_race_small,
+    async_all_small_capped,
+    async_all_nested_capped,
     state_fetch_hit,
     state_fetch_concurrent_miss,
+    kv_incr,
     coroutine_wrap_generator,
     coroutine_resume_loop,
     serve_dispatch_by_globals,

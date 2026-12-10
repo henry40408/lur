@@ -401,11 +401,42 @@ table itself), this prevents cross-request global bleed.
 
 ### Cron
 
-Each job runs a `cron_loop`: compute the next fire from the 6-field spec, sleep (or stop on
-shutdown), run on a pooled VM. Single-flight by default (an `AtomicBool` skips a tick while the
+Each job runs a `cron_loop`: a `Ticker` finds the next fire from the 6-field spec, the loop
+sleeps (or stops on shutdown) and asks the ticker again, and runs on a pooled VM once the
+ticker says the tick is due. Single-flight by default (an `AtomicBool` skips a tick while the
 previous run is in flight; `overlap = true` allows concurrency). Missed ticks are never
 replayed. A per-job `timeout` overrides the per-event timeout. Errors and timeouts are logged
 with the job name, never propagated.
+
+Ticks are decided by the wall clock, but the sleep is a monotonic timer, so it can return
+before the wall clock reaches the tick (clock slew, or a clock stepped back). A wake therefore
+never fires by itself: the ticker compares the wall clock with the scheduled instant and the
+loop sleeps the remainder if it is early. A tick at or before the last one fired is never
+scheduled, so one scheduled instant runs at most once, unless the clock is set back past the
+tolerance below.
+
+- **Sleep cap.** No sleep is longer than 60 s (`MAX_SLEEP`); the loop re-reads the clock and
+  asks the ticker again. A clock step or a host suspend during a long sleep is therefore seen
+  within a minute, not when the original sleep would have ended. A re-poll that is still early
+  sleeps again and never fires.
+- **Step back detection** compares two consecutive readings of the wall clock, and readings are
+  as far apart as the sleep in progress (up to 60 s). A step back of S during a sleep of W
+  shows as W - S, so it is noticed only when S is more than W plus the 5 s tolerance
+  (`CLOCK_STEP_TOLERANCE`): about 65 s for a job that runs every minute or less often, about
+  15 s for one that runs every 10 s, about 6 s for one that runs every second.
+- **Small step back** (a leap second, slew, or any step under that threshold) keeps the
+  schedule's place. A tick that already fired does not fire again; the next run is only
+  delayed. Nothing is logged.
+- **Larger step back** is a clock being set right (for example an RTC read 8 h ahead at boot,
+  then corrected by NTP). The ticker drops the tick it was waiting for and the last tick fired,
+  logs `cron[<name>]: wall clock moved back by <step>; rescheduling` at warn level, and
+  schedules from the new time. Holding on to the old state would silence the job for as long
+  as the step. The price: ticks the clock re-reads after such a step run again, because they
+  are on the new timeline, and a tick that fell inside the sleep where the correction happened
+  is lost (at most one tick per correction; missed ticks are never replayed). Many small steps
+  in quick succession add up and can also trigger a reset.
+- **Forward jump or late wake** fires the overdue tick once; the ticks it skipped are not
+  replayed (unchanged). If the clock is then corrected back, the rule above applies.
 
 **Known limitations.**
 
@@ -431,7 +462,12 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   sites in `storage/sqlite.rs` and `storage/postgres.rs`; user values stay in bind params.
 - **`lur.kv`.** `add`/`cas`/`incr`/`decr` are single statements; `update` (read-modify-write)
   uses the backend's `kv_update` transaction. `get` always returns bytes (counters as
-  decimal strings).
+  decimal strings). A counter is an `i64`: a step that would leave that range raises and
+  writes nothing. SQLite would store the sum as a `REAL`, so the upsert's `WHERE` admits only
+  a value inside the range `counter_range_for_step` computes in Rust (and `typeof` integer);
+  a refused call then reads the row to word its error (best effort, it may be stale). Postgres
+  `BIGINT` addition fails the statement itself (SQLSTATE 22003), and the `WHERE` also refuses
+  a counter row without a number, so no refused call writes.
 - **Expiry.** Every `lur_kv` row has a nullable `expires_at` (epoch ms; `NULL` = never). A row
   with `expires_at <= now` is absent for every op, and `now` is read in Rust (`now_ms`), never
   from the database clock, so SQLite and Postgres agree. Expired rows are deleted when the pool
@@ -458,8 +494,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   counter (per VM in app data, or the store's for keyed) and releases it on drop; over
   `--replacer-max-bytes` it runs a GC and, if still over, raises. No shared mutable state
   is reachable from a script besides this keyed registry.
-- **Invariants:** kv counters are integers; `kv.get` returns bytes; `db.tx`/`kv.update` are
-  write transactions; integer steps (`kv.incr`/`decr`, `state.incr`/`decr`) reject fractions.
+- **Invariants:** kv counters are integers and never leave the `i64` range; `kv.get` returns
+  bytes; `db.tx`/`kv.update` are write transactions; integer steps (`kv.incr`/`decr`,
+  `state.incr`/`decr`) reject fractions.
 
 ### SQLite (`storage/sqlite.rs`)
 
@@ -984,18 +1021,18 @@ The `AbortSlot` match above still decides the HTTP response for an uncaught abor
 
 [`capabilities/async_ops.rs`](src/capabilities/async_ops.rs): `lur.async.sleep` and
 combinators `all`/`race`/`any`/`settled` over arrays of zero-arg functions. `--max-concurrency`
-is an `Arc<Semaphore>`; each task takes an owned permit before running. Lua still runs one step
-at a time — tasks interleave only at I/O awaits; `race`/`any` drop (cancel) the remaining
-futures on settlement. Error tables raised in a task keep their identity (see "Error tables
-across `lur.async` tasks").
+is an `Arc<Semaphore>`; each task takes an owned permit before running and holds it until it
+settles, except while it waits for a combinator call of its own (see "Nested combinators under
+`--max-concurrency`"). Lua still runs one step at a time — tasks interleave only at I/O awaits;
+`race`/`any` drop (cancel) the remaining futures on settlement. Error tables raised in a task
+keep their identity (see "Error tables across `lur.async` tasks").
 
 Every combinator goes through one `drive` helper: a `FuturesUnordered` holding at most a
 *window* of futures (`--max-concurrency`, and for `map` also `opts.limit`), refilled as items
 finish, with results placed by index. The first error (or `race`/`any` winner) returns at once
 and drops the rest. Bounding the window keeps a long list from parking thousands of futures
 on the semaphore, which was quadratic in list length. `map(list, fn, opts?)` runs
-`fn(item, index)` per element; nested combinators under a tight `--max-concurrency` can
-still starve.
+`fn(item, index)` per element.
 
 **Rationale.**
 
@@ -1008,8 +1045,6 @@ still starve.
   - The window is `--max-concurrency`, narrowed by `map`'s `opts.limit`. `limit` is a per-call
     bound, so there is no per-call semaphore; only the global permit is acquired inside each
     task, since it is shared across calls.
-  - Nested combinators (a `map` inside `map`/`all`/`any`) under a tight `--max-concurrency` can
-    still starve: a parent task holds a global permit while its children wait for one.
 - **`limit`** must be an integer >= 1 (`math.huge`, floats and strings raise naming
   `opts.limit`); values above the item count are harmless.
 - **`drop_errors`** compacts the result in input order (failed items vanish, later indexes
@@ -1017,6 +1052,79 @@ still starve.
   leaves a hole, as in `all`.
 - **The list must be a pure array** (non-sequence keys raise) so a typo'd dict is not silently
   ignored.
+
+### Nested combinators under `--max-concurrency`
+
+A task that calls a combinator waits for that call's tasks, and they need permits too. If every
+task kept its permit to the end, `N` parents waiting for their children would hold all `N`
+permits and the children could never start: the script hung until `--timeout`, or for ever
+without one (`--max-concurrency 1` with an `all` inside an `all` task).
+
+The rule: **a capped task holds a permit while it runs, and not while it waits for a combinator
+call of its own.** So at most `N` tasks run at once at any depth, and no task that holds a
+permit ever waits for one.
+
+- A capped task (`run_capped`) keeps the permit it took in a `Held` slot and sets it as the task local `HELD` for
+  the task's future. `drive` checks for `HELD` once, as a `Lender`, and polls its tasks through
+  it: at the first poll that stays pending the `Lender` takes the permit out of the slot, which
+  gives it back to the semaphore. When the loop ends (a result, an error, or the losers of
+  `race`/`any`/a failure dropped), the `Lender` puts a permit in the slot again and only then
+  returns to the task's Lua code.
+- **The calling task takes the permit of the task that ended the call.** `run_capped` hands its
+  permit out with the result, `drive` frees the permit of every task as it finishes, except
+  the one that ends the call (the `race`/`any` winner, the first failure, or the last task of
+  the list), and the `Lender` puts that one in the slot. Only if the call lent and no task
+  handed one over does it queue for a new permit. Without the handoff the permit would go back
+  to the semaphore and to the longest waiter, which can be a task that waits for the result of
+  this very call (a `fetch` follower of the key the task is loading), and the call would not
+  return.
+- Outside a capped task (the script's own calls) `HELD` is unset and the `Lender` does nothing;
+  on an uncapped VM `drive` does not even look (`Window::lends`), as the call is hot. A task
+  local, as `LEADING` in `state.rs`, because it follows the task's future and is seen by the
+  calls the task makes and by nothing else.
+- **Cancelling stays simple.** The slot is empty while the task waits for its children and while
+  it waits for a permit, so dropping the task frees at most the permit it holds, never one
+  twice and never one it lent; a permit being acquired is dropped with the future. `race` and
+  `any` drop their losers before the calling task takes a permit again.
+- A call that settles at its first poll never lends: no permit round trip, no requeue. Cost: a
+  capped task's future is boxed, one allocation per started capped task, and holds the `Held`
+  slot; an uncapped task is as before (the boxing keeps its future, the hot one, from growing by
+  the capped state: measured, that growth alone cost about 4% on a small `race`).
+- A task that ends with no permit in its slot (see the coroutine limit below) hands none over,
+  and the call queues for a new one behind the tasks already waiting.
+
+**Rejected.**
+
+- *Nested calls bypass the cap* (only the outermost combinator takes permits): total
+  concurrency would then grow with depth, up to `N` per level, so `N` would no longer mean
+  anything for a script that nests.
+- *An error for a nested call under a cap*: breaks scripts that run uncapped, for a flag whose
+  job is to limit load, not to restrict how a script is structured.
+- *Lending at the start of every call*: a permit round trip for calls that never wait, such as
+  `all` over cheap tasks.
+- *Returning the permit with `add_permits` and taking one back with `forget`*, with no slot: a
+  task cancelled while it has lent would leave the semaphore one permit too large for good,
+  since no permit can be taken back when all are in use.
+- *Reserving permits for children*: sizes the cap by depth, and deadlocks again once the reserve
+  is used.
+
+**Known limits.**
+
+- Only a combinator call lends. A task that waits on anything else (a sleep, I/O, a `fetch`
+  waiting for its leader, a transaction lock) keeps its permit. So tasks that wait for one
+  another in some other way can still use up every permit, for example followers of a `fetch`
+  key whose loader needs one for a combinator call of its own, or tasks that wait for a
+  transaction lock held by a task that needs a permit.
+- A combinator call that has to wait where Lua cannot yield is cancelled with an error, after it
+  has lent the permit. That is a call made inside a coroutine made by `coroutine.create` or
+  `coroutine.wrap` (see [`lur.state`](#lurstate)), or inside a function that Luau calls
+  from native code, such as a `table.sort` comparator. A task that catches that error runs on
+  without a permit until a later combinator call that waits returns, or until its end, so the
+  cap can be exceeded by that task meanwhile. The call's tasks keep their permits until a
+  garbage collection frees them, and for some calls none comes (one made more than a level down
+  in a coroutine, or in a `table.sort` comparator), so the cap can also shrink: at
+  `--max-concurrency 1` the rest of the run then waits until `--timeout`. These need a script
+  that waits inside a coroutine or a comparator, which the error above already rejects.
 
 ## Diagnostics & docs rendering
 
