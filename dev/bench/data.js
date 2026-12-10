@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796913581577,
+  "lastUpdate": 1796914633804,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13445,6 +13445,204 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 100947627,
             "range": "± 1174601",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e09c9cac7b098228739d937011004185fa884aa8",
+          "message": "fix(db): free the connection of a cancelled SQLite call at once (#302)\n\n* fix(db): open one shared in-memory database for `--db :memory:`\n\n`--db :memory:` failed on the first call (`no such table: main.lur_kv`):\nevery pooled connection opened its own private, empty in-memory\ndatabase, and under `lur serve` every VM's pool had another one.\nA shared-cache memory URI (`file:m?mode=memory&cache=shared`) hung a\nscript that called `lur.db.query` inside `lur.db.tx`: SQLite fails the\nreader with SQLITE_LOCKED, sqlx waits for the writer's transaction to\nend through unlock_notify, and the writer is the `tx` body waiting for\nthat same call. SQLite cannot see the cycle and `busy_timeout` does not\ncover it.\n\nEvery in-memory spelling (`:memory:`, `file::memory:`, a `file:` URI\nwith `mode=memory` or `vfs=memdb`, with or without `cache=shared`) now\nopens one SQLite `memdb` database. It is created per `RuntimeConfig`,\nshared by every pool, VM, request and cron run, and kept alive by a\nkeeper connection that runs no SQL. All connections still go through\nthe restricted pool options, the authorizer and the lockdown step.\n\n- The size is capped at `--memory` through SQLITE_FCNTL_SIZE_LIMIT\n  (clamped to what the allocator accepts, about 2 GiB). The limit is a\n  property of the database, so `PRAGMA max_page_count` cannot lift it.\n  This is the only new `unsafe` call (`memory.rs`).\n- A call made while the script's `db.tx` is open waits for the busy\n  timeout and then fails with `database is locked` instead of hanging\n  (about 5 s for a read, `kv.set` and `kv.delete`; about 25 s for the\n  writes that `retry_busy` repeats). `memdb` has no reader/writer\n  concurrency; the README and ARCHITECTURE say so.\n- `cache=shared` on a file database is refused at first use with a\n  clear error. It had the same hang and cannot be made to fail fast.\n- `RuntimeConfig` gains a public `memory_db` field, shared by every VM\n  built from one config. Embedders that build the struct without\n  `..Default::default()` must add it.\n- `StorageConfig` replaces the growing list of positional arguments of\n  `Shared::new` and `db::install`.\n\nTests (`tests/db_memory.rs`, 13, and unit tests in `memory.rs`) cover\nevery spelling, data outliving the connection that made it, separate\nconfigs staying separate, commit and rollback, the nested-call cases\nthrough the real CLI, the size cap, cross-VM visibility under `serve`,\nconcurrent writers, and an unchanged file database.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n* fix(db): free the connection of a cancelled SQLite call at once\n\nA SQLite call can be cancelled by the deadline, a timeout or as a\n`lur.async.race` loser. The connection's abandon mark was read by the\nprogress handler and the commit hook only, and neither runs while SQLite\nwaits for the write lock. A cancelled statement or `BEGIN IMMEDIATE`\ntherefore kept its pool connection for the whole busy timeout (about\n5 s), and about ten of them made the database unusable for that long.\n\n- A busy handler of our own (`sqlite/busy.rs`) follows SQLite's default\n  back-off up to the same busy timeout, sleeps in 5 ms slices and gives\n  up as soon as the call is abandoned. Its state lives in\n  `sqlite3_set_clientdata`, so the connection owns it.\n- `PinnedTransaction::begin` now runs under the same watch, so a dropped\n  `db.tx` that is still waiting to start is abandoned too.\n- The progress handler looks every 10 VM instructions instead of 1000.\n  A statement that calls a slow function per row could keep running for\n  more than 1.5 s after it was cancelled. This costs about 2% on a\n  CPU-bound scan.\n\n`sqlite3_interrupt` is not used: it is not checked inside a busy handler\nand does nothing for a statement still queued for the worker thread.\n\nKnown limits, documented in README.md and ARCHITECTURE.md: a single\nbuilt-in function call (such as `randomblob` over hundreds of MB) cannot\nbe interrupted; a script that runs `PRAGMA busy_timeout = n` replaces\nthe handler for that connection, so a cancelled call can then hold it for\nup to `n`; and the pragma now reads back 0.\n\nTests: unit tests for the handler, the dropped `begin` and the check\ninterval, and `tests/db_lock_wait.rs` for cancelled writes, transactions\nand `kv` writes (file and in-memory), a waiter that is not cancelled,\n`serve` pool isolation and the CLI deadline. A `sqlite_calls` bench\ngroup is added.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n* test(db): loosen the prompt-return bound in the lock wait tests\n\nA coverage build on CI took 507 ms against the 500 ms bound. A kept connection would cost the 5 s busy timeout, so 2.5 s still catches it.\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\n---------\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T22:50:56+08:00",
+          "tree_id": "4e3d7d097cc1f8b969be9d8c5643616b66508351",
+          "url": "https://github.com/henry40408/lur/commit/e09c9cac7b098228739d937011004185fa884aa8"
+        },
+        "date": 1796914633264,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 398120,
+            "range": "± 12309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5998,
+            "range": "± 114",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 191414,
+            "range": "± 1906",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 22686360,
+            "range": "± 441103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3535058,
+            "range": "± 28000",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1970760,
+            "range": "± 27536",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 3923376,
+            "range": "± 24064",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 12566893,
+            "range": "± 170359",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1934673,
+            "range": "± 13373",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2172323,
+            "range": "± 35195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 50273934,
+            "range": "± 2982496",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1286941,
+            "range": "± 13947",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1538444,
+            "range": "± 119632",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11623,
+            "range": "± 160",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12242,
+            "range": "± 99",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16497,
+            "range": "± 214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 304279,
+            "range": "± 2737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_query_x200",
+            "value": 11445286,
+            "range": "± 371349",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_exec_x200",
+            "value": 11255856,
+            "range": "± 170336",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_tx_x50",
+            "value": 8611371,
+            "range": "± 306848",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_get_x200",
+            "value": 10779467,
+            "range": "± 330750",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_set_x200",
+            "value": 49611341,
+            "range": "± 1474009",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_query_x200",
+            "value": 11051196,
+            "range": "± 225255",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_exec_x200",
+            "value": 10819765,
+            "range": "± 266121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_tx_x50",
+            "value": 8370445,
+            "range": "± 164837",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_get_x200",
+            "value": 10872089,
+            "range": "± 199657",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_set_x200",
+            "value": 11523183,
+            "range": "± 354615",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1315827,
+            "range": "± 27010",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 104414797,
+            "range": "± 1319335",
             "unit": "ns/iter"
           }
         ]
