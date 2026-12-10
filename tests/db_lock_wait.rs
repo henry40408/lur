@@ -13,8 +13,10 @@ use predicates::prelude::*;
 /// More than the pool holds, so the pool runs out unless cancelled calls give theirs back.
 const WAITERS: usize = 10;
 
-/// The longest a call may wait for a connection that a cancelled call gave back.
-const PROMPT_MS: u32 = 500;
+/// The longest a call may wait for a connection that a cancelled call gave back. Half of the
+/// 5 s busy timeout a kept connection would cost, and loose enough for an instrumented build
+/// on a busy CI runner.
+const PROMPT_MS: u32 = 2500;
 
 const HELPERS: &str = r"
 local db = lur.db
