@@ -400,11 +400,42 @@ table itself), this prevents cross-request global bleed.
 
 ### Cron
 
-Each job runs a `cron_loop`: compute the next fire from the 6-field spec, sleep (or stop on
-shutdown), run on a pooled VM. Single-flight by default (an `AtomicBool` skips a tick while the
+Each job runs a `cron_loop`: a `Ticker` finds the next fire from the 6-field spec, the loop
+sleeps (or stops on shutdown) and asks the ticker again, and runs on a pooled VM once the
+ticker says the tick is due. Single-flight by default (an `AtomicBool` skips a tick while the
 previous run is in flight; `overlap = true` allows concurrency). Missed ticks are never
 replayed. A per-job `timeout` overrides the per-event timeout. Errors and timeouts are logged
 with the job name, never propagated.
+
+Ticks are decided by the wall clock, but the sleep is a monotonic timer, so it can return
+before the wall clock reaches the tick (clock slew, or a clock stepped back). A wake therefore
+never fires by itself: the ticker compares the wall clock with the scheduled instant and the
+loop sleeps the remainder if it is early. A tick at or before the last one fired is never
+scheduled, so one scheduled instant runs at most once, unless the clock is set back past the
+tolerance below.
+
+- **Sleep cap.** No sleep is longer than 60 s (`MAX_SLEEP`); the loop re-reads the clock and
+  asks the ticker again. A clock step or a host suspend during a long sleep is therefore seen
+  within a minute, not when the original sleep would have ended. A re-poll that is still early
+  sleeps again and never fires.
+- **Step back detection** compares two consecutive readings of the wall clock, and readings are
+  as far apart as the sleep in progress (up to 60 s). A step back of S during a sleep of W
+  shows as W - S, so it is noticed only when S is more than W plus the 5 s tolerance
+  (`CLOCK_STEP_TOLERANCE`): about 65 s for a job that runs every minute or less often, about
+  15 s for one that runs every 10 s, about 6 s for one that runs every second.
+- **Small step back** (a leap second, slew, or any step under that threshold) keeps the
+  schedule's place. A tick that already fired does not fire again; the next run is only
+  delayed. Nothing is logged.
+- **Larger step back** is a clock being set right (for example an RTC read 8 h ahead at boot,
+  then corrected by NTP). The ticker drops the tick it was waiting for and the last tick fired,
+  logs `cron[<name>]: wall clock moved back by <step>; rescheduling` at warn level, and
+  schedules from the new time. Holding on to the old state would silence the job for as long
+  as the step. The price: ticks the clock re-reads after such a step run again, because they
+  are on the new timeline, and a tick that fell inside the sleep where the correction happened
+  is lost (at most one tick per correction; missed ticks are never replayed). Many small steps
+  in quick succession add up and can also trigger a reset.
+- **Forward jump or late wake** fires the overdue tick once; the ticks it skipped are not
+  replayed (unchanged). If the clock is then corrected back, the rule above applies.
 
 **Known limitations.**
 

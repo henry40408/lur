@@ -1119,7 +1119,10 @@ disables it.
 - A `lur.db` write inside a `kv.update` transform blocks on the lock; on Postgres it hangs
   unless `--timeout` is set.
 - Cron: UTC only (no timezone setting), in-memory schedule, no missed-run replay, no
-  `@every` interval syntax.
+  `@every` interval syntax. A system clock set back by more than 5 s plus the time since a
+  job last read it (at most a minute) is logged as a warning and restarts the schedule from
+  the new time, so ticks the clock re-reads run again. A smaller step back only delays the
+  next run.
 - Not implemented: streaming response bodies / `lur.http` downloads, multipart bodies
   (`req.valid_body` answers 415; no `req.multipart`), retries, cookie jar, proxies, a
   TLS-verification opt-out, managed migrations, in-memory DB, named SQL params,
