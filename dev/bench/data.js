@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796913107295,
+  "lastUpdate": 1796913581577,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13307,6 +13307,144 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 57447503,
             "range": "± 2154280",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c13f3bab100d7ccd357caa74e693b06f0648a5c",
+          "message": "fix(db): open one shared in-memory database for `--db :memory:` (#299)\n\n`--db :memory:` failed on the first call (`no such table: main.lur_kv`):\nevery pooled connection opened its own private, empty in-memory\ndatabase, and under `lur serve` every VM's pool had another one.\nA shared-cache memory URI (`file:m?mode=memory&cache=shared`) hung a\nscript that called `lur.db.query` inside `lur.db.tx`: SQLite fails the\nreader with SQLITE_LOCKED, sqlx waits for the writer's transaction to\nend through unlock_notify, and the writer is the `tx` body waiting for\nthat same call. SQLite cannot see the cycle and `busy_timeout` does not\ncover it.\n\nEvery in-memory spelling (`:memory:`, `file::memory:`, a `file:` URI\nwith `mode=memory` or `vfs=memdb`, with or without `cache=shared`) now\nopens one SQLite `memdb` database. It is created per `RuntimeConfig`,\nshared by every pool, VM, request and cron run, and kept alive by a\nkeeper connection that runs no SQL. All connections still go through\nthe restricted pool options, the authorizer and the lockdown step.\n\n- The size is capped at `--memory` through SQLITE_FCNTL_SIZE_LIMIT\n  (clamped to what the allocator accepts, about 2 GiB). The limit is a\n  property of the database, so `PRAGMA max_page_count` cannot lift it.\n  This is the only new `unsafe` call (`memory.rs`).\n- A call made while the script's `db.tx` is open waits for the busy\n  timeout and then fails with `database is locked` instead of hanging\n  (about 5 s for a read, `kv.set` and `kv.delete`; about 25 s for the\n  writes that `retry_busy` repeats). `memdb` has no reader/writer\n  concurrency; the README and ARCHITECTURE say so.\n- `cache=shared` on a file database is refused at first use with a\n  clear error. It had the same hang and cannot be made to fail fast.\n- `RuntimeConfig` gains a public `memory_db` field, shared by every VM\n  built from one config. Embedders that build the struct without\n  `..Default::default()` must add it.\n- `StorageConfig` replaces the growing list of positional arguments of\n  `Shared::new` and `db::install`.\n\nTests (`tests/db_memory.rs`, 13, and unit tests in `memory.rs`) cover\nevery spelling, data outliving the connection that made it, separate\nconfigs staying separate, commit and rollback, the nested-call cases\nthrough the real CLI, the size cap, cross-VM visibility under `serve`,\nconcurrent writers, and an unchanged file database.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T22:33:50+08:00",
+          "tree_id": "f02efc0c3dd9fcd783bb4f4c6fbbdf7452cb899a",
+          "url": "https://github.com/henry40408/lur/commit/1c13f3bab100d7ccd357caa74e693b06f0648a5c"
+        },
+        "date": 1796913580836,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 385968,
+            "range": "± 9753",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5630,
+            "range": "± 82",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 201951,
+            "range": "± 10271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21219270,
+            "range": "± 303172",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3464824,
+            "range": "± 24922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1945458,
+            "range": "± 16333",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 3728854,
+            "range": "± 33495",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 12092441,
+            "range": "± 284363",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2064460,
+            "range": "± 18491",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2175458,
+            "range": "± 34874",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 41516120,
+            "range": "± 1696379",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1426201,
+            "range": "± 20294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1633350,
+            "range": "± 79211",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11650,
+            "range": "± 248",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12366,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16432,
+            "range": "± 319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 388354,
+            "range": "± 3258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1237471,
+            "range": "± 20055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 100947627,
+            "range": "± 1174601",
             "unit": "ns/iter"
           }
         ]
