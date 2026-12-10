@@ -62,7 +62,8 @@ One binary, two modes, one shared core:
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap`/`running` re-done as Luau C functions: they [cancel a call that waits inside a coroutine](#lurstate) with an error and count resume depth for `fetch` single-flight; uses `unsafe`. |
-| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `memory.rs`, `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/memory.rs` | The in-memory database that `--db :memory:` (or a `file:` URI naming memory) opens: SQLite's `memdb` VFS, one database per `RuntimeConfig` held open by a keeper connection, its size cap, and the classifier of `--db` spellings. Uses `unsafe` for one `sqlite3_file_control` call. |
 | `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
 ## Shared core: `build_lua`
@@ -248,8 +249,8 @@ A read or write that waits for the other end is a syscall neither layer can inte
 null · log · json · base64 · crypto · cookie · time · url · charset · html · xml · feed · validate · io · fs · http · env · db · kv · async · args · serve · state · text
 ```
 
-`fs`/`http`/`env` get an `Arc<Policy>`; `db` gets the `--db` target and passes the shared
-handle to `kv`; `async` gets the concurrency cap; `serve` gets a `Registry` only under
+`fs`/`http`/`env` get an `Arc<Policy>`; `db` gets the `--db` target, the config's shared
+`MemoryDb` and the `--memory` cap, and passes the shared handle to `kv`; `async` gets the concurrency cap; `serve` gets a `Registry` only under
 `lur serve` (`None` in one-shot, so `lur.serve.*` raises).
 
 Scalar arguments go through `argcheck::arg` (keeps mlua coercion, raises
@@ -453,7 +454,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 
 - **Seam.** `db.rs`/`kv.rs` call the backend-neutral `Backend` enum;
   `StorageTarget::resolve` picks the backend from `--db` (`postgres://`/`postgresql://` →
-  Postgres, else a SQLite path) and `Shared::ensure` opens it on first use. The kv value
+  Postgres; `:memory:` or a `file:` URI naming memory → the in-memory SQLite database;
+  `cache=shared` on a file → an error; else a SQLite path) and `Shared::ensure` opens it on
+  first use. The kv value
   model (opaque bytes vs. integer counter) is defined at the seam.
 - **SQL safety.** Dynamic SQL is wrapped in `sqlx::AssertSqlSafe` at the statement-building
   sites in `storage/sqlite.rs` and `storage/postgres.rs`; user values stay in bind params.
@@ -501,6 +504,35 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   `lur_kv(key TEXT PRIMARY KEY, value BLOB, expires_at INTEGER)` — counters are stored as
   SQLite integers.
 - Write transactions (`db.tx`, `kv.update`) use `BEGIN IMMEDIATE`.
+- **In-memory database** (`storage/sqlite/memory.rs`). `RuntimeConfig.memory_db` holds one
+  `MemoryDb` that every VM built from the config shares, like `state` and `http_cache`, so
+  `lur serve` has one database for all its pools. It is SQLite's `memdb` VFS under a name of its
+  own (`/lur-memory-<n>`, journal in memory), opened by `SqliteBackend::open_memory` through the
+  same `open_pool_with` and pool options as a file. Rationale and the rejected alternatives are
+  in the module docs; the points that bind other code:
+  - **Never open a memory database with a shared cache.** A reader that the cache's table lock
+    fails waits, in sqlx's `unlock_notify`, for the writer's transaction to end, and the
+    `db.tx` body that is the writer is waiting for that reader. `memdb` gives the reader
+    `SQLITE_BUSY` instead, and the 5 s `busy_timeout` bounds it. A shared cache on a file has
+    the same cycle, so `resolve` refuses it.
+  - **A keeper connection holds the database.** `SQLite` frees a `memdb` database with its
+    last connection, and the pool closes connections (idle, or changed by script SQL), so
+    `MemoryDb` keeps one connection that runs no SQL. It is why the data outlives the pool.
+  - **The size limit is the database's own** (`SQLITE_FCNTL_SIZE_LIMIT` through the keeper),
+    set when the database is created from `memory_limit`; a script's `PRAGMA max_page_count`
+    changes only its connection. With `--memory 0` the `memdb` default of 1 GiB stands. The
+    limit is clamped to `MAX_SIZE_LIMIT` (2147483391, `SQLITE_MAX_ALLOCATION_SIZE`): `memdb`
+    grows the store to twice what a write needs, up to the limit, and a request above that
+    size fails with `disk I/O error`, not `database or disk is full`.
+  - **A writer excludes every other connection**, since `memdb` has no WAL: while one holds a
+    write transaction, the others, readers too, wait for the busy timeout and then fail with
+    `database is locked`. A call made outside `tx` while a `db.tx` of the same script is open
+    fails that way. A read, `kv.set` and `kv.delete` fail after about 5 s, and a write that
+    `retry_busy` repeats (`db.exec`, `kv.add`, `kv.incr`, `kv.expire`, `begin`) after about 25
+    to 27 s. A `lur.kv` call inside a `kv.update` transform does not wait: `reject_kv_reentry`
+    refuses it. The nested call is not detected earlier, because a statement of another
+    `lur.async` task has to wait for the transaction, not fail, and from the call alone the
+    two look alike.
 - Lock contention has two complementary layers: a 5 s `busy_timeout` waits out ordinary
   write-lock contention; `retry_busy` (5 attempts, full-jitter backoff) covers locks the busy
   handler can't wait on — the WAL pragma on a fresh connection and fail-fast lock upgrades.

@@ -42,7 +42,8 @@
 //! in arithmetic); Redis's `-1`/`-2` would make `ttl < 1000` true for a missing key.
 //!
 //! **Limit**: a `lur.db` write inside a `kv.update` transform blocks on the lock; on Postgres
-//! it hangs unless `--timeout` is set.
+//! it hangs unless `--timeout` is set. On a `:memory:` database a `lur.db` read waits too, and
+//! fails with `database is locked` after about 5 s.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

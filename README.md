@@ -140,7 +140,7 @@ Scripts are Luau source text; precompiled bytecode is refused.
 | `--state-max-entries` | N | `0` | Cap on `lur.state` entries; only `evictable` ones are dropped for room, otherwise the write raises; `0` = unlimited. |
 | `--state-max-bytes` | SIZE | `0` | Cap on the total size of `lur.state`; same rule; `0` = unlimited. |
 | `--max-concurrency` | N (>= 1) | unbounded | Cap on running `lur.async.*` tasks per VM; a task waiting for the tasks of a combinator call (`all`, `map`, ...) of its own is not running. |
-| `--db` | PATH or URL | | SQLite file or `postgres://`/`postgresql://` URL backing `lur.db` / `lur.kv`. |
+| `--db` | PATH or URL | | SQLite file, `:memory:` (an [in-memory database](#storage-requires---db)) or `postgres://`/`postgresql://` URL backing `lur.db` / `lur.kv`. |
 | `--config` | FILE | | Load a specific config file. Conflicts with `--no-config`. |
 | `--no-config` | — | | Ignore all config — pure strict, zero grants. |
 
@@ -165,6 +165,10 @@ holds for that VM outside the heap, so a VM may take about twice `--memory`:
 These sizes are estimates, usually several times the size of the input for markup made of
 many small elements. A call that would go over the budget first collects garbage, and then
 fails like any other allocation over the cap.
+
+An [in-memory `--db` database](#storage-requires---db) is outside both budgets. It is one
+database for the process, and `--memory` caps its size (with `--memory 0`, SQLite's own limit
+of 1 GiB applies; a larger `--memory` is held to just under 2 GiB).
 
 ### One-shot only
 
@@ -672,8 +676,8 @@ allowlists.
 
 ### Storage (requires `--db`)
 
-`--db` takes a SQLite path or a `postgres://`/`postgresql://` URL; the scheme picks the
-backend at first use. There is no SQL-portability layer — placeholders and types are
+`--db` takes a SQLite path or `:memory:`, or a `postgres://`/`postgresql://` URL; the scheme
+picks the backend at first use. There is no SQL-portability layer — placeholders and types are
 native to the backend.
 
 #### `lur.db`
@@ -702,6 +706,31 @@ native to the backend.
 - **SQLite contention** — write transactions use `BEGIN IMMEDIATE`; a 5 s `busy_timeout`
   plus up to 5 jittered attempts on single-statement writes, lock acquisition, and open
   absorb "database is locked".
+- **In-memory SQLite** — `--db :memory:` opens a database that lives in memory and is gone
+  when the process ends. `file::memory:` and any `file:` URI with `mode=memory` (or
+  `vfs=memdb`) mean the same, whatever else the URI says, a name or `cache=shared` included.
+  - It is one database for the process, not one per connection: every connection of the pool
+    sees the same tables and `lur.kv` keys, and under `lur serve` so does every VM, in every
+    request and cron run. A second `lur` process has a database of its own.
+  - `--memory` caps its size, and a statement that would go past the cap fails with
+    `database or disk is full`; with `--memory 0` SQLite's own limit of 1 GiB applies. The cap
+    never goes above 2,147,483,391 bytes (just under 2 GiB) however large `--memory` is,
+    because SQLite cannot grow the database past that. A script cannot lift the cap with
+    `PRAGMA max_page_count`.
+  - It has no concurrency between a writer and anything else: while one connection holds a
+    write transaction, every other connection, readers too, waits up to the 5 s
+    `busy_timeout` and then fails with `database is locked`. A call made through `lur.db` or
+    `lur.kv`, and not through `tx`, while a `db.tx` of the same script is open (or, for
+    `lur.db`, a `kv.update` transform is running) fails the same way. It does not hang; use
+    `tx.exec` and `tx.query` inside `db.tx`. How long it takes to fail:
+    - a read, `lur.kv.set` and `lur.kv.delete`: about 5 s;
+    - `lur.db.exec`, `lur.kv.add`, `lur.kv.incr`, `lur.kv.expire` and starting another
+      transaction are tried again, up to 5 times: about 25 to 27 s.
+
+    A `lur.kv` call inside a `kv.update` transform is refused at once and does not wait.
+  - `cache=shared` on a database file is refused when `lur.db` or `lur.kv` first opens it: a
+    call like that would wait for the transaction that it is made in, for ever. Without
+    `cache=shared` such a file works as before.
 - **SQLite refuses some SQL**, in every profile, so that a script stays within the `--db`
   database:
   - `ATTACH`, `DETACH` and `VACUUM INTO` a file (plain `VACUUM` works);
@@ -1117,7 +1146,8 @@ disables it.
   outside `lur.fs`'s confinement.
 - Allowlists: no subdomain wildcards, CIDR ranges, path globs, or env-name prefixes.
 - A `lur.db` write inside a `kv.update` transform blocks on the lock; on Postgres it hangs
-  unless `--timeout` is set.
+  unless `--timeout` is set. On a `:memory:` database a `lur.db` read waits too, and fails
+  with `database is locked` after about 5 s.
 - Cron: UTC only (no timezone setting), in-memory schedule, no missed-run replay, no
   `@every` interval syntax. A system clock set back by more than 5 s plus the time since a
   job last read it (at most a minute) is logged as a warning and restarts the schedule from
@@ -1125,7 +1155,7 @@ disables it.
   next run.
 - Not implemented: streaming response bodies / `lur.http` downloads, multipart bodies
   (`req.valid_body` answers 415; no `req.multipart`), retries, cookie jar, proxies, a
-  TLS-verification opt-out, managed migrations, in-memory DB, named SQL params,
+  TLS-verification opt-out, managed migrations, named SQL params,
   socket/queue trigger sources, `lur.serve.on_start`,
   configurable SQLite `busy_timeout`, machine-readable (`--error-format=json`) diagnostics,
   symmetric/asymmetric crypto and KDFs, signed cookies, `lur docs <section>`.

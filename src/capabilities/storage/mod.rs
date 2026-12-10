@@ -1,5 +1,6 @@
 //! Storage backend seam: keeps `db.rs`/`kv.rs` backend-neutral. The `--db`
-//! scheme picks `SQLite` or `Postgres`.
+//! scheme picks `SQLite` or `Postgres`; a `SQLite` value that names memory picks the
+//! in-memory database (see `sqlite::memory`).
 //!
 //! ## Design notes
 //!
@@ -8,7 +9,7 @@
 //! - **No SQL translation.** Each backend uses its native dialect and placeholders (`?` is a
 //!   jsonb operator in Postgres, so translating would be ambiguous).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -18,7 +19,8 @@ pub(crate) mod postgres;
 pub(crate) mod sqlite;
 
 use postgres::{PgBackend, PgTransaction};
-use sqlite::{SqliteBackend, SqliteTransaction};
+pub use sqlite::MemoryDb;
+use sqlite::{Spelling, SqliteBackend, SqliteTransaction};
 
 /// Wall clock in epoch milliseconds; the only clock kv expiry uses, so every
 /// backend agrees on "now" regardless of the database server's own clock.
@@ -108,17 +110,26 @@ pub(crate) struct ExecResult {
 }
 
 enum StorageTarget {
-    Sqlite(std::path::PathBuf),
+    Sqlite(PathBuf),
+    SqliteMemory,
     Postgres(String),
 }
 
 impl StorageTarget {
-    fn resolve(path: &std::path::Path) -> Self {
-        match path.to_str() {
-            Some(s) if s.starts_with("postgres://") || s.starts_with("postgresql://") => {
-                StorageTarget::Postgres(s.to_owned())
-            }
-            _ => StorageTarget::Sqlite(path.to_path_buf()),
+    fn resolve(path: &Path) -> mlua::Result<Self> {
+        if let Some(url) = path.to_str()
+            && (url.starts_with("postgres://") || url.starts_with("postgresql://"))
+        {
+            return Ok(StorageTarget::Postgres(url.to_owned()));
+        }
+        match sqlite::spelling(path) {
+            Spelling::Memory => Ok(StorageTarget::SqliteMemory),
+            Spelling::File => Ok(StorageTarget::Sqlite(path.to_path_buf())),
+            Spelling::SharedCacheFile => Err(Error::runtime(format!(
+                "lur.db: opening {}: cache=shared is not supported (a call made inside \
+                 lur.db.tx would wait for that transaction for ever)",
+                path.display()
+            ))),
         }
     }
 }
@@ -231,18 +242,31 @@ impl Transaction {
     }
 }
 
+/// Which database `lur.db` and `lur.kv` open.
+pub(crate) struct StorageConfig {
+    pub path: Option<PathBuf>,
+    /// What a `--db` that names memory opens; shared by every VM built from one config.
+    pub memory: Arc<MemoryDb>,
+    /// Size limit in bytes of that database when it is created; 0 for `SQLite`'s own.
+    pub memory_limit: usize,
+}
+
 /// Backend handle shared by `lur.db` and `lur.kv`, opened on first use.
 #[derive(Clone)]
 pub(crate) struct Shared {
     cell: Arc<OnceLock<Backend>>,
     path: Arc<Option<PathBuf>>,
+    memory: Arc<MemoryDb>,
+    memory_limit: usize,
 }
 
 impl Shared {
-    pub(crate) fn new(db_path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(config: StorageConfig) -> Self {
         Self {
             cell: Arc::new(OnceLock::new()),
-            path: Arc::new(db_path),
+            path: Arc::new(config.path),
+            memory: config.memory,
+            memory_limit: config.memory_limit,
         }
     }
 
@@ -254,8 +278,11 @@ impl Shared {
             self.path.as_ref().as_ref().ok_or_else(|| {
                 Error::runtime("lur.db: no database configured; pass --db <path>")
             })?;
-        let backend = match StorageTarget::resolve(path) {
+        let backend = match StorageTarget::resolve(path)? {
             StorageTarget::Sqlite(p) => Backend::Sqlite(SqliteBackend::open(&p).await?),
+            StorageTarget::SqliteMemory => {
+                Backend::Sqlite(SqliteBackend::open_memory(&self.memory, self.memory_limit).await?)
+            }
             StorageTarget::Postgres(url) => Backend::Postgres(PgBackend::open(&url).await?),
         };
         let _ = self.cell.set(backend);
@@ -272,6 +299,8 @@ impl Shared {
         Self {
             cell,
             path: Arc::new(None),
+            memory: Arc::default(),
+            memory_limit: 0,
         }
     }
 }
