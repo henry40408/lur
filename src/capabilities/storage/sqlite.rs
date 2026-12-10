@@ -1,6 +1,7 @@
 //! `SQLite` storage backend: pool, SQL, `?` binding, row→Lua mapping, busy retry. What
 //! script SQL is refused lives in `lockdown`, the transactions `lur` runs in `transaction`,
-//! stopping the statements of dropped calls in `cancel`, the in-memory database in `memory`.
+//! stopping the statements of dropped calls in `cancel`, the wait for a lock that a dropped call
+//! gives up in `busy`, the in-memory database in `memory`.
 //!
 //! ## Design notes
 //!
@@ -11,6 +12,7 @@
 //!   the success path a round trip to the connection's worker thread. A cancelled statement
 //!   ends it without asking (see `cancel`).
 
+mod busy;
 mod cancel;
 mod lockdown;
 mod memory;
@@ -167,7 +169,8 @@ fn restricted_pool_options() -> SqlitePoolOptions {
 
 async fn prepare_connection(conn: &mut SqliteConnection) -> sqlx::Result<()> {
     lockdown::apply(conn).await?;
-    cancel::install(conn).await
+    cancel::install(conn).await?;
+    busy::install(conn).await
 }
 
 /// Create `lur_kv`, adding `expires_at` to tables that predate TTLs.
@@ -936,6 +939,34 @@ pub(super) async fn max1_backend(dir: &std::path::Path) -> SqliteBackend {
         pool,
         purge: PurgeClock::default(),
     }
+}
+
+// A pool of `max_connections` restricted connections to `options`, waiting for locks as long
+// as `lur` does, with `lur_kv` in place.
+#[cfg(test)]
+pub(super) async fn contended_pool(
+    options: sqlx::sqlite::SqliteConnectOptions,
+    max_connections: u32,
+) -> SqlitePool {
+    let pool = restricted_pool_options()
+        .max_connections(max_connections)
+        .connect_with(options.busy_timeout(BUSY_TIMEOUT))
+        .await
+        .unwrap();
+    ensure_kv_schema(&pool).await.unwrap();
+    pool
+}
+
+// Take the write lock on a connection of `pool`; it is held until the connection is dropped.
+#[cfg(test)]
+pub(super) async fn hold_write_lock(pool: &SqlitePool) -> sqlx::pool::PoolConnection<sqlx::Sqlite> {
+    let mut conn = pool.acquire().await.unwrap();
+    let session = lockdown::session(&mut conn).await.unwrap();
+    session
+        .run_control(&mut conn, "BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    conn
 }
 
 #[cfg(test)]

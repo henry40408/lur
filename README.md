@@ -784,7 +784,9 @@ native to the backend.
   `lur.db.tx: transaction rolled back because a statement in it was cancelled`.
 - **On SQLite, a cancelled call commits nothing more.** A statement that has not committed
   never does, and `lur` interrupts one that is working through rows. A statement that had
-  already committed keeps its effect.
+  already committed keeps its effect. One that is waiting for the write lock stops waiting
+  and gives its connection back at once, not after the rest of the 5 s `busy_timeout`, so
+  cancelled calls cannot use up the pool's connections while another writer holds the lock.
 - **On Postgres, a cancelled statement outside a transaction may still commit** if it ends
   within about a second. After that `lur` closes its connection, and the server stops the
   statement, logging `FATAL: connection to client lost`. For that `lur` sets
@@ -1145,6 +1147,15 @@ disables it.
 - Sandbox: no OS-level hardening (landlock/seccomp). The SQLite `--db` path is opened
   outside `lur.fs`'s confinement.
 - Allowlists: no subdomain wildcards, CIDR ranges, path globs, or env-name prefixes.
+- SQLite cannot be stopped inside one function call. A cancelled statement, or one past
+  `--timeout`, ends between rows or at its next lock wait, but a call that builds one huge
+  value (`randomblob(n)` or `replace` over hundreds of MB, up to SQLite's limit of 1e9 bytes)
+  runs to its end first, which holds its connection for that long.
+- A script that sets `PRAGMA busy_timeout = n` on SQLite makes a call that is cancelled while
+  it waits for a lock go on waiting for up to `n` ms. `n` can be as large as 2147483647 (about
+  24.8 days), so one call can hold a connection of the pool until the other writer releases the
+  lock, and ten such calls use up the pool. A script that has not set it reads 0 from
+  `PRAGMA busy_timeout`, although its calls do wait up to 5 s for a lock.
 - A `lur.db` write inside a `kv.update` transform blocks on the lock; on Postgres it hangs
   unless `--timeout` is set. On a `:memory:` database a `lur.db` read waits too, and fails
   with `database is locked` after about 5 s.
