@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796912389841,
+  "lastUpdate": 1796912724881,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13037,6 +13037,138 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 106387246,
             "range": "± 2244630",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e7873073ee211ff27ee41b79aede0a11b7b4b980",
+          "message": "fix(async): let a nested combinator run under `--max-concurrency` (#300)\n\nWith `--max-concurrency N`, every `lur.async` task took a permit and held\nit until it ended. A task that called `all`, `map`, `race`, `settled` or\n`any` waits for its own children, and the children need permits too. N\nparents waiting on their children held all N permits, so no child ever\nstarted and the script hung until `--timeout` (or for ever without one).\n`lur --max-concurrency 1` with an `all` inside an `all` task is enough.\n\nA capped task now lends its permit back to the semaphore while it waits\ninside a combinator call of its own, and takes one back before its Lua\ncode continues. At most N tasks run at once at any depth, and a task\nthat holds a permit never waits for one.\n\n- A task-local `Held` slot owns the task's permit. `drive` polls its\n  tasks through a `Lender`: the permit is lent only when the call stays\n  pending after its first poll, so a call that settles at once costs\n  nothing, and an uncapped VM never looks at the slot.\n- The task whose call ends the combinator (a `race`/`any` winner, the\n  first failure, or the last task of the list) hands its permit straight\n  to the caller. Returning it to the semaphore let tasks that wait for\n  that result, such as the followers of a `fetch` whose loader runs a\n  combinator, take it first and the loader never finished.\n- `run_task` returns the uncapped future unchanged and boxes the capped\n  one, so the hot uncapped path does not grow. `map_task` is folded into\n  `run_task`.\n- A cancelled task, a cancelled loser and a timed-out handler give every\n  permit back; the semaphore is never inflated.\n\nKnown limits, documented in ARCHITECTURE.md and README.md: only a\ncombinator call lends, so tasks that wait for one another through\nsomething else (the followers of a `fetch`, a `lur.db.tx` lock) can\nstill use up every permit; a combinator that has to wait where Lua\ncannot yield is cancelled with an error and its tasks keep their\npermits until a GC; a task that catches that error can exceed the cap by\none.\n\nTests cover nesting at every depth under caps of 1 and 2, `map` with a\nlimit, `race`/`any`/`settled`, failures, the real cap (peak concurrency),\ncancellation while waiting and while queueing, the `fetch` handoff, the\nCLI repro and a timed-out handler in `serve`. Nine of them time out on\nthe unfixed code. Two benches for the capped path are added.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T22:20:27+08:00",
+          "tree_id": "202c3d489a98725012db53379812da90708180b0",
+          "url": "https://github.com/henry40408/lur/commit/e7873073ee211ff27ee41b79aede0a11b7b4b980"
+        },
+        "date": 1796912723348,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 193458,
+            "range": "± 8214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3392,
+            "range": "± 41",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 282204,
+            "range": "± 9134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 14990269,
+            "range": "± 232916",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2274684,
+            "range": "± 187621",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1369056,
+            "range": "± 84367",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 2480875,
+            "range": "± 24363",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 7987970,
+            "range": "± 413952",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1357585,
+            "range": "± 224382",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2125087,
+            "range": "± 27356",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1119855,
+            "range": "± 15741",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1426995,
+            "range": "± 25953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 7714,
+            "range": "± 267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 8137,
+            "range": "± 255",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 11450,
+            "range": "± 139",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 334686,
+            "range": "± 32410",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 712453,
+            "range": "± 18890",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 58533559,
+            "range": "± 1946867",
             "unit": "ns/iter"
           }
         ]
