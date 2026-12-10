@@ -934,7 +934,12 @@ assert(ok or err ~= nil)
 - `map` options: `opts.limit` (integer >= 1) caps that call's in-flight tasks;
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
-- `--max-concurrency` caps in-flight tasks per VM.
+- `--max-concurrency` caps the tasks running at once per VM. A task that calls `all`, `map` or
+  another combinator gives up its slot while it waits for that call's tasks and takes one again
+  before it runs on, so a call nested in a task no longer waits for a slot that its own caller
+  holds. A task that waits on anything else keeps its slot, such as for a `sleep` or I/O, so
+  tasks that wait for one another that way can still use up every slot: for example, followers
+  of a `fetch` whose `fn` needs a slot, or tasks waiting for a `lur.db.tx` lock.
 - `settled` holds failed tasks' error messages until every task has ended. If they go over
   the memory limit, the call raises and the tasks still running are cancelled.
 - Errors from tasks: a `lur.validate` or `lur.serve.abort` table reaches `pcall` around
