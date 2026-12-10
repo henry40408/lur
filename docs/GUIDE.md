@@ -799,7 +799,7 @@ Key/value store on the `--db` backend; string keys, raw-byte values.
 | `delete(key)` | | |
 | `add(key, value)` | bool | atomic set-if-absent |
 | `cas(key, expected, new)` | bool | atomic; `nil` expected = must be absent, `nil` new = delete; counters (`incr`/`decr`) are stored as integers, so `cas` never matches them |
-| `incr` / `decr(key, n?)` | integer | atomic counters, start from 0, step 1 |
+| `incr` / `decr(key, n?)` | integer | atomic counters, start from 0, step 1; a result outside the 64-bit integer range raises and leaves the counter unchanged |
 | `update(key, fn)` | | atomic read-modify-write; return `nil` to delete |
 | `expire(key, ms)` | bool | sets an expiry on a live key |
 | `ttl(key)` | `ms, exists` | see [Expiry](#expiry) |
@@ -825,6 +825,13 @@ assert(lur.kv.cas("once", "first", "nope")  == false)
 assert(lur.kv.incr("hits")    == 1)
 assert(lur.kv.incr("hits", 4) == 5)
 assert(lur.kv.decr("hits", 2) == 3)
+
+-- a counter never wraps or turns into a float: a step past the 64-bit
+-- integer range raises, and the counter keeps its value
+lur.kv.incr("big", 2^62)
+local ok, err = pcall(function() return lur.kv.incr("big", 2^62) end)
+assert(not ok and tostring(err):find("would overflow", 1, true))
+assert(lur.kv.get("big") == "4611686018427387904")
 
 -- update: return the new value, or nil to delete
 lur.kv.update("counter", function(cur)

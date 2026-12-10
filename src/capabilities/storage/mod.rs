@@ -33,19 +33,47 @@ pub(crate) fn expiry_at(now: i64, ttl_ms: Option<i64>) -> Option<i64> {
     ttl_ms.map(|t| now.saturating_add(t))
 }
 
-/// Maps the `RETURNING` row of an incr upsert to the new count. The upsert's
-/// `WHERE` filters out non-integer live values, so no row means "not an integer".
-pub(crate) fn incr_result<R>(row: Option<R>, voice: &str) -> mlua::Result<i64>
+/// Why an incr changed nothing: the call fails before anything is written.
+pub(crate) enum IncrRefusal {
+    /// The live value is not an integer counter.
+    NotInteger,
+    /// Adding the step would leave the `i64` range.
+    Overflow,
+}
+
+impl IncrRefusal {
+    pub(crate) fn into_error(self, voice: &str, key: &str) -> Error {
+        match self {
+            Self::NotInteger => {
+                Error::runtime(format!("{voice}: existing value is not an integer"))
+            }
+            Self::Overflow => Error::runtime(format!(
+                "{voice}: counter {key:?} would overflow the 64-bit integer range and was left unchanged"
+            )),
+        }
+    }
+}
+
+/// The values a counter may hold so that adding `delta` stays inside the `i64` range.
+/// Computed here in exact `i64` arithmetic, because `SQLite` turns an overflowing integer
+/// sum into a `REAL` rather than failing.
+pub(crate) fn counter_range_for_step(delta: i64) -> std::ops::RangeInclusive<i64> {
+    // The branch keeps both subtractions in range: `MAX - delta` needs `delta >= 0` and
+    // `MIN - delta` needs `delta < 0`.
+    if delta >= 0 {
+        i64::MIN..=i64::MAX - delta
+    } else {
+        i64::MIN - delta..=i64::MAX
+    }
+}
+
+/// The new count from the `RETURNING` row of an incr upsert.
+pub(crate) fn incr_count<R>(row: &R, voice: &str) -> mlua::Result<i64>
 where
     R: sqlx::Row,
     usize: sqlx::ColumnIndex<R>,
     i64: for<'r> sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
 {
-    let Some(row) = row else {
-        return Err(Error::runtime(format!(
-            "{voice}: existing value is not an integer"
-        )));
-    };
     row.try_get::<i64, usize>(0)
         .map_err(|e| Error::runtime(format!("{voice}: {e}")))
 }
@@ -252,4 +280,34 @@ impl Shared {
 #[cfg(test)]
 pub(crate) async fn sqlite_max1_backend(dir: &std::path::Path) -> Backend {
     Backend::Sqlite(sqlite::max1_backend(dir).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counter_range_for_step;
+
+    #[test]
+    fn counter_range_admits_exactly_the_values_whose_sum_fits() {
+        let edges = [
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000,
+            -1,
+            0,
+            1,
+            1_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for delta in edges {
+            let range = counter_range_for_step(delta);
+            for value in edges {
+                assert_eq!(
+                    range.contains(&value),
+                    value.checked_add(delta).is_some(),
+                    "{value} + {delta}"
+                );
+            }
+        }
+    }
 }
