@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796826575052,
+  "lastUpdate": 1796912389841,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -12917,6 +12917,126 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 107823328,
             "range": "± 1760854",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6fac30fe510ed10f7f684c992ca8369e62577631",
+          "message": "fix(serve): run a cron tick once when the timer wakes early (#298)\n\nThe cron loop computed each next fire time from the wall clock only,\nslept on a monotonic timer and fired after every wake. A timer that\nreturned before the wall clock reached the scheduled instant (slew, or a\nclock stepped back) fired the tick, then computed the same tick again, so\nthe handler ran twice for one scheduled instant.\n\nA per-job Ticker now remembers the tick it is waiting for and the last\ntick it fired. A wake fires only once the wall clock has reached the\ntick; an early wake sleeps the remainder. Sleeps are capped at 60 s so a\nsuspend or a clock step is noticed within a minute. A step back of more\nthan 5 s between two readings restarts the schedule from the new time\nand logs a warning, so jobs do not go silent for as long as the step.\n\nLate wakes still fire once and skip the ticks they slept through; the\nsingle-flight skip and shutdown handling are unchanged.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T22:14:22+08:00",
+          "tree_id": "d5de1313b3dbf33686e3871401c0dc95cfdbb942",
+          "url": "https://github.com/henry40408/lur/commit/6fac30fe510ed10f7f684c992ca8369e62577631"
+        },
+        "date": 1796912388664,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 401083,
+            "range": "± 17138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 5932,
+            "range": "± 49",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 194222,
+            "range": "± 6045",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20332463,
+            "range": "± 406123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3430790,
+            "range": "± 71568",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1899049,
+            "range": "± 17541",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1950979,
+            "range": "± 124659",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2203222,
+            "range": "± 59380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1362849,
+            "range": "± 18285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1556504,
+            "range": "± 50922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11472,
+            "range": "± 97",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12061,
+            "range": "± 63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16163,
+            "range": "± 301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 306240,
+            "range": "± 7110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1296059,
+            "range": "± 25056",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 106387246,
+            "range": "± 2244630",
             "unit": "ns/iter"
           }
         ]
