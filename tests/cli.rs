@@ -516,6 +516,19 @@ fn max_concurrency_caps_inflight_async_tasks() {
 }
 
 #[test]
+fn max_concurrency_one_runs_a_task_that_waits_on_tasks_of_its_own() {
+    lur()
+        .arg("--max-concurrency")
+        .arg("1")
+        .arg("--timeout")
+        .arg("5s")
+        .arg(fixture("async_nested.lua"))
+        .assert()
+        .code(0)
+        .stdout(predicate::eq("inner"));
+}
+
+#[test]
 fn max_concurrency_zero_is_rejected() {
     lur()
         .arg("--max-concurrency")

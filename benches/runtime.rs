@@ -64,6 +64,37 @@ fn async_race_small(c: &mut Criterion) {
     });
 }
 
+/// A runtime whose `lur.async` tasks share `max_concurrency` permits.
+fn capped_runtime(max_concurrency: usize) -> Runtime {
+    Runtime::with_config(RuntimeConfig {
+        max_concurrency: Some(max_concurrency),
+        ..Default::default()
+    })
+    .expect("runtime builds")
+}
+
+/// Many small `lur.async.all` calls under `--max-concurrency`: what each task
+/// pays for holding a permit.
+fn async_all_small_capped(c: &mut Criterion) {
+    let rt = capped_runtime(4);
+    let src = "local f = function() return 1 end \
+               local n = 0 for _ = 1, 1000 do n = n + #lur.async.all({ f, f }) end return n";
+    c.bench_function("async_all_small_capped_x1000", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
+/// Tasks that wait for tasks of their own under `--max-concurrency`.
+fn async_all_nested_capped(c: &mut Criterion) {
+    let rt = capped_runtime(2);
+    let src = "local f = function() return 1 end \
+               local g = function() return #lur.async.all({ f, f }) end \
+               local n = 0 for _ = 1, 1000 do n = n + #lur.async.all({ g, g }) end return n";
+    c.bench_function("async_all_nested_capped_x1000", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
 /// `lur.state.fetch` on a cached key: the hit path, which must not pay for
 /// single-flight.
 fn state_fetch_hit(c: &mut Criterion) {
@@ -178,6 +209,8 @@ criterion_group!(
     async_map_limit,
     async_all_small,
     async_race_small,
+    async_all_small_capped,
+    async_all_nested_capped,
     state_fetch_hit,
     state_fetch_concurrent_miss,
     coroutine_wrap_generator,

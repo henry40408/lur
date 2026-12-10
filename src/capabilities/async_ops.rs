@@ -9,21 +9,33 @@
 //! thousands of futures on the global semaphore (quadratic in list length),
 //! and the first error returns immediately regardless of list length.
 //!
+//! A capped task holds its `--max-concurrency` permit while it runs, but not
+//! while it waits for the tasks of a combinator call it made: [`drive`] hands
+//! the permit back at its first wait and takes one again before the task runs
+//! on. Otherwise tasks that wait for their own tasks could hold every permit
+//! and leave those tasks none. See [`Lender`], and ARCHITECTURE.md, "Nested
+//! combinators under `--max-concurrency`", for why this and not the
+//! alternatives, and for what it does not cover.
+//!
 //! Error tables (`lur.validate`, `lur.serve.abort`) raised in a task reach
 //! the combinator flattened to a string; [`fail`] recovers the table
 //! ([`raise::recover`]) and `all`/`race`/`map` re-raise it through a
 //! [`raise::raising_hot`] wrapper, so `pcall` around the combinator sees the
 //! table. While tasks succeed the only extra cost is that wrapper's frame.
 
-use std::future::Future;
+use std::cell::Cell;
+use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::future::Either;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use mlua::{Function, Lua, Table, Value};
-use tokio::sync::Semaphore;
+use mlua::{Function, IntoLuaMulti, Lua, Table, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{argcheck, raise};
 use crate::async_call;
@@ -100,12 +112,111 @@ fn charge_tasks(lua: &Lua, items: usize, window: usize) -> mlua::Result<Option<C
 struct Window<'a> {
     lua: &'a Lua,
     size: usize,
+    /// The VM is capped, so a task that makes the call may hold a permit to
+    /// lend. An uncapped VM, the hot path, never looks for one.
+    lends: bool,
+}
+
+/// The `max_concurrency` permit of a running task, where the combinator calls
+/// the task makes can reach it, so that a call can hand it back while it waits.
+struct Held {
+    sem: Arc<Semaphore>,
+    /// Empty while the task has lent it.
+    permit: Cell<Option<OwnedSemaphorePermit>>,
+}
+
+tokio::task_local! {
+    /// The permit of the capped task being polled. A task local, not a thread
+    /// local, for the reason `LEADING` in `state.rs` gives: it follows the
+    /// task's future, so the combinator calls the task makes see it and nothing
+    /// else does, e.g. a sibling task or the script's own calls.
+    static HELD: Held;
+}
+
+async fn acquire(sem: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    Arc::clone(sem)
+        .acquire_owned()
+        .await
+        .expect("semaphore never closed")
+}
+
+/// A task that has ended: its result, and the permit it still held.
+struct Finished {
+    result: mlua::Result<Value>,
+    /// Always `None` on an uncapped VM.
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+/// What a combinator call does with the permit of the capped task that made
+/// it, if it was made by one: the call's own tasks may need that permit, so the
+/// call hands it back at its first wait. When the call ends, the task gets a
+/// permit again before its code runs on, whatever the result: the permit of
+/// the task that ended the call if there is one, so that it does not queue
+/// behind tasks that wait for the result of this call (see [`drive`]), else a
+/// new one. A call that settles at once never touches the permit.
+///
+/// A task that is cancelled while it waits has no permit to free, and one
+/// cancelled while it waits for a new permit has not got it yet, so no
+/// cancellation can free a permit twice or lose one.
+struct Lender {
+    /// False outside a capped task: the script's own calls, an uncapped VM.
+    capped: bool,
+    lent: bool,
+}
+
+impl Lender {
+    fn new(lends: bool) -> Self {
+        // `lends` first: an uncapped VM does not even look.
+        let capped = lends && HELD.try_with(|_| ()).is_ok();
+        Self {
+            capped,
+            lent: false,
+        }
+    }
+
+    /// Passes `polled` on, lending the permit if it is the call's first wait.
+    fn after_poll<T>(&mut self, polled: Poll<T>) -> Poll<T> {
+        if !self.capped || self.lent || polled.is_ready() {
+            return polled;
+        }
+        // Dropping the permit gives it back to the semaphore.
+        self.lent = HELD.try_with(|held| drop(held.permit.take())).is_ok();
+        polled
+    }
+
+    /// Gives the task a permit again if the call lent its own. `spare` is
+    /// freed if the call did not.
+    async fn reclaim(&self, spare: Option<OwnedSemaphorePermit>) {
+        if !self.lent {
+            return;
+        }
+        let Some(permit) = spare_or_queue(spare).await else {
+            return;
+        };
+        // Without the task's scope (it is always there) the permit just drops.
+        let _ = HELD.try_with(|held| held.permit.set(Some(permit)));
+    }
+}
+
+/// `spare` if there is one, else a permit taken behind those already queued.
+async fn spare_or_queue(spare: Option<OwnedSemaphorePermit>) -> Option<OwnedSemaphorePermit> {
+    if spare.is_some() {
+        return spare;
+    }
+    let sem = HELD.try_with(|held| Arc::clone(&held.sem)).ok()?;
+    Some(acquire(&sem).await)
 }
 
 /// Poll `items` within `window`, creating the next future only when one
 /// finishes. `on_result(index, result)` sees results in completion order;
 /// `Break(b)` stops early, dropping (cancelling) everything in flight and
 /// queued. Returns the break value, or `None` once every item finished.
+/// The task that called the combinator does not hold its permit while this
+/// waits (see [`Lender`]). Each finished task gives its permit back at once,
+/// except the one that ends the call, a `Break` or the last of the list, whose
+/// permit goes to the caller: keeping any other would starve the tasks still to
+/// run, and returning it to the semaphore would let the tasks that queued
+/// behind it take it, while some of them may be waiting for this very call.
 async fn drive<T, F, B>(
     items: Vec<T>,
     window: Window<'_>,
@@ -113,52 +224,82 @@ async fn drive<T, F, B>(
     mut on_result: impl FnMut(usize, mlua::Result<Value>) -> ControlFlow<B>,
 ) -> Option<B>
 where
-    F: Future<Output = mlua::Result<Value>>,
+    F: Future<Output = Finished>,
 {
     let size = window.size.max(1);
     let mut queue = items.into_iter().enumerate();
     let mut pending = FuturesUnordered::new();
-    loop {
+    let mut lender = Lender::new(window.lends);
+    let mut spare = None;
+    let outcome = loop {
         while pending.len() < size {
             let Some((i, item)) = queue.next() else { break };
             // `map`, not an async block, which would hold the future twice over.
-            pending.push(make(i, item).map(move |result| (i, result)));
+            pending.push(make(i, item).map(move |finished| (i, finished)));
         }
-        let (i, result) = pending.next().await?;
+        let next = poll_fn(|cx| lender.after_poll(pending.poll_next_unpin(cx))).await;
+        let Some((i, Finished { result, permit })) = next else {
+            break None;
+        };
+        let last = pending.is_empty() && queue.len() == 0;
         if let ControlFlow::Break(b) = on_result(i, result) {
             // Cancels pending calls; a poll is running, so no GC is.
             async_call::uncapped(window.lua, || drop(pending));
-            return Some(b);
+            spare = permit;
+            break Some(b);
         }
-    }
-}
-
-/// One `map` item. The per-call `limit` is enforced by the caller's window,
-/// so only the global `max_concurrency` permit is taken here.
-async fn map_task(
-    lua: &Lua,
-    f: Function,
-    item_and_index: (Value, usize),
-    global: Option<Arc<Semaphore>>,
-) -> mlua::Result<Value> {
-    let _global = match global {
-        Some(s) => Some(s.acquire_owned().await.expect("semaphore never closed")),
-        None => None,
+        if last {
+            spare = permit;
+        }
     };
-    async_call::call(lua, &f, item_and_index).await
+    lender.reclaim(spare).await;
+    outcome
 }
 
 fn task_list(tasks: &Table) -> mlua::Result<Vec<Function>> {
     tasks.clone().sequence_values::<Function>().collect()
 }
 
-/// Run one task, holding a `max_concurrency` permit (if capped) until it settles.
-async fn run_task(lua: &Lua, f: Function, sem: Option<Arc<Semaphore>>) -> mlua::Result<Value> {
-    let _permit = match sem {
-        Some(s) => Some(s.acquire_owned().await.expect("semaphore never closed")),
-        None => None,
-    };
-    async_call::call(lua, &f, ()).await
+/// Run one task, holding a `max_concurrency` permit (if capped) until it
+/// settles, except while it waits for a combinator call of its own. A `map`
+/// call's `limit` is enforced by its window, so only this global permit is
+/// taken here. The permit leaves with the result, for [`drive`] to place.
+///
+/// The capped path is boxed so that the future of an uncapped task, the hot
+/// one, does not grow by the state of a capped one.
+fn run_task(
+    lua: &Lua,
+    f: Function,
+    args: impl IntoLuaMulti,
+    sem: Option<Arc<Semaphore>>,
+) -> impl Future<Output = Finished> {
+    match sem {
+        None => Either::Left(run_uncapped(lua, f, args)),
+        Some(sem) => Either::Right(Box::pin(run_capped(lua, f, args, sem))),
+    }
+}
+
+async fn run_uncapped(lua: &Lua, f: Function, args: impl IntoLuaMulti) -> Finished {
+    let result = async_call::call(lua, &f, args).await;
+    Finished {
+        result,
+        permit: None,
+    }
+}
+
+async fn run_capped(
+    lua: &Lua,
+    f: Function,
+    args: impl IntoLuaMulti,
+    sem: Arc<Semaphore>,
+) -> Finished {
+    let permit = Cell::new(Some(acquire(&sem).await));
+    let held = Held { sem, permit };
+    let mut call = pin!(HELD.scope(held, async_call::call(lua, &f, args)));
+    let result = call.as_mut().await;
+    // The slot is empty at the end of the task, but for the permit it holds.
+    let permit = call.take_value().and_then(|held| held.permit.take());
+    Finished { result, permit }
 }
 
 /// Concurrency limits shared by every combinator.
@@ -171,7 +312,8 @@ struct Limits {
     cap: usize,
 }
 
-/// `max_concurrency` caps concurrently running combinator tasks per VM.
+/// `max_concurrency` caps concurrently running combinator tasks per VM; a task
+/// waiting for the tasks of a combinator call of its own is not running.
 /// `factory` is the VM's [`raise::factory`].
 pub fn install(
     lua: &Lua,
@@ -234,8 +376,9 @@ fn all_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua::
                 Window {
                     lua: &lua,
                     size: cap,
+                    lends: sem.is_some(),
                 },
-                |_, f| run_task(&lua, f, sem.clone()),
+                |_, f| run_task(&lua, f, (), sem.clone()),
                 |i, result| match result {
                     Ok(v) => {
                         slots[i] = v;
@@ -277,8 +420,9 @@ fn settled_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
                 Window {
                     lua: &lua,
                     size: cap,
+                    lends: sem.is_some(),
                 },
-                |_, f| run_task(&lua, f, sem.clone()),
+                |_, f| run_task(&lua, f, (), sem.clone()),
                 |i, result| {
                     let result = result.map_err(|e| fail(&lua, e));
                     match count_message(&mut kept, &result) {
@@ -351,8 +495,9 @@ fn race_fn(lua: &Lua, limits: &Limits, sentinel: &Arc<raise::Sentinel>) -> mlua:
                 Window {
                     lua: &lua,
                     size: cap,
+                    lends: sem.is_some(),
                 },
-                |_, f| run_task(&lua, f, sem.clone()),
+                |_, f| run_task(&lua, f, (), sem.clone()),
                 |_, result| ControlFlow::Break(result.map_err(|e| fail(&lua, e))),
             )
             .await;
@@ -384,8 +529,9 @@ fn any_fn(lua: &Lua, limits: &Limits) -> mlua::Result<Function> {
                 Window {
                     lua: &lua,
                     size: cap,
+                    lends: sem.is_some(),
                 },
-                |_, f| run_task(&lua, f, sem.clone()),
+                |_, f| run_task(&lua, f, (), sem.clone()),
                 |_, result| match result {
                     Ok(value) => ControlFlow::Break(Ok(value)),
                     Err(e) => {
@@ -534,8 +680,12 @@ async fn run_map(
     let mut slots: Vec<Option<Value>> = vec![None; items.len()];
     let failed = drive(
         items,
-        Window { lua, size: window },
-        |i, item| map_task(lua, func.clone(), (item, i + 1), limits.sem.clone()),
+        Window {
+            lua,
+            size: window,
+            lends: limits.sem.is_some(),
+        },
+        |i, item| run_task(lua, func.clone(), (item, i + 1), limits.sem.clone()),
         |i, result| match result {
             Ok(v) => {
                 slots[i] = Some(v);
