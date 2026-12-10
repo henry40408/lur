@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796912724881,
+  "lastUpdate": 1796913107295,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13169,6 +13169,144 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 58533559,
             "range": "± 1946867",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "925690f735c1c80323251ed4bb7375445655ba67",
+          "message": "fix(kv): refuse a counter step that would overflow the 64-bit range (#301)\n\nOn SQLite, `lur.kv.incr`/`decr` past `i64::MAX` or `i64::MIN` did not\nfail cleanly: SQLite promotes an overflowing integer sum to REAL, so the\ncounter was rewritten as a float and the call then failed with an opaque\nsqlx decode error (`mismatched types; Rust type i64 ... REAL`). The\nstored value stayed corrupted.\n\nOn Postgres an overflowing step already failed atomically, but with the\nopaque `bigint out of range`. A malformed counter row (`kind = 1`,\n`num IS NULL`) was written by the upsert (its expiry was set) and only\nthen failed to decode.\n\nNow an overflowing step fails with\n`lur.kv.incr: counter \"k\" would overflow the 64-bit integer range and\nwas left unchanged`, and nothing is written.\n\n- SQLite: the upsert's WHERE requires `typeof(value) = 'integer' AND\n  value BETWEEN ?6 AND ?7`. The bounds are the live values that still\n  fit after adding the step, computed in Rust (`counter_range_for_step`)\n  and bound as parameters, so the check and the write stay one atomic\n  statement and the SQL stays static. A refused call returns no row and\n  leaves the value and its expiry untouched. One extra read, judged at\n  the upsert's own time, only picks the message (overflow vs not an\n  integer).\n- Postgres: SQLSTATE 22003 is mapped to the same error, matched by code\n  and not by message text, and the conflict WHERE gains `num IS NOT NULL`\n  so a malformed row is refused before any write.\n- `decr(key, -(2^63))` raises the same wording instead of \"step too\n  large\".\n- `IncrRefusal` replaces `incr_result`.\n\nRows that the old behaviour already turned into a REAL are reported as\n\"not an integer\" and cannot be incremented.\n\nTests: `tests/kv_incr.rs` (9 SQLite tests, plus two for the review\nfixes) covers both ends of the range, large steps, a step of\n`i64::MIN`, the ends being reachable, an untouched expiry on refusal,\nan expired counter restarting, non-integer values, and four threads\nracing to exactly `i64::MAX`. Exact extremes are seeded through\n`lur.db.exec`, since Luau numbers are f64. Two Postgres tests cover the\noverflow and the malformed row. A `kv_incr_x100` bench is added.\n\n\nClaude-Session: https://claude.ai/code/session_01DLpzDER6spgK4GV4hqtJDY\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T22:26:33+08:00",
+          "tree_id": "14416b09172df976142e695ba98e0f4bc3e9a5f5",
+          "url": "https://github.com/henry40408/lur/commit/925690f735c1c80323251ed4bb7375445655ba67"
+        },
+        "date": 1796913106830,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 188112,
+            "range": "± 2599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3340,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 276184,
+            "range": "± 24998",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 14626140,
+            "range": "± 891215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2222521,
+            "range": "± 33282",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1322517,
+            "range": "± 72457",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 2405922,
+            "range": "± 154816",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 7651556,
+            "range": "± 632150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1306336,
+            "range": "± 13647",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2094167,
+            "range": "± 31152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 36864868,
+            "range": "± 2888096",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1114471,
+            "range": "± 21835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1437615,
+            "range": "± 56778",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 7560,
+            "range": "± 353",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 7891,
+            "range": "± 181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 11225,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 325725,
+            "range": "± 10342",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 710883,
+            "range": "± 9094",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 57447503,
+            "range": "± 2154280",
             "unit": "ns/iter"
           }
         ]
