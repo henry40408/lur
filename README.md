@@ -807,7 +807,7 @@ native to the backend.
 | `delete(key)` | | |
 | `add(key, value)` | bool | atomic set-if-absent |
 | `cas(key, expected, new)` | bool | atomic; `nil` expected = must be absent, `nil` new = delete |
-| `incr` / `decr(key, n?)` | new integer | atomic integer counters, start from 0, step 1 |
+| `incr` / `decr(key, n?)` | new integer | atomic integer counters, start from 0, step 1; raises and leaves the counter as it was when the result would leave the 64-bit integer range |
 | `update(key, fn)` | | atomic read-modify-write; return `nil` to delete |
 | `expire(key, ms)` | bool | |
 | `ttl(key)` | `ms, exists` | |

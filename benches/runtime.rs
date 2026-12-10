@@ -93,6 +93,21 @@ fn state_fetch_concurrent_miss(c: &mut Criterion) {
     });
 }
 
+/// `lur.kv.incr` on a `SQLite` counter: the upsert every rate limiter pays per request.
+fn kv_incr(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let rt = Runtime::with_config(RuntimeConfig {
+        db_path: Some(dir.path().join("bench.db")),
+        ..Default::default()
+    })
+    .expect("runtime builds");
+    let src = "local n = 0 for _ = 1, 100 do n = lur.kv.incr('hits', 1, { ttl_ms = 3600000 }) end \
+               return n";
+    c.bench_function("kv_incr_x100", |b| {
+        b.iter(|| rt.run(black_box(src)).unwrap());
+    });
+}
+
 /// A generator-heavy script: 10k `coroutine.wrap` iterations, pricing any
 /// wrapper around `coroutine.resume`/`wrap`.
 fn coroutine_wrap_generator(c: &mut Criterion) {
@@ -180,6 +195,7 @@ criterion_group!(
     async_race_small,
     state_fetch_hit,
     state_fetch_concurrent_miss,
+    kv_incr,
     coroutine_wrap_generator,
     coroutine_resume_loop,
     serve_dispatch_by_globals,

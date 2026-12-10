@@ -428,7 +428,12 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   sites in `storage/sqlite.rs` and `storage/postgres.rs`; user values stay in bind params.
 - **`lur.kv`.** `add`/`cas`/`incr`/`decr` are single statements; `update` (read-modify-write)
   uses the backend's `kv_update` transaction. `get` always returns bytes (counters as
-  decimal strings).
+  decimal strings). A counter is an `i64`: a step that would leave that range raises and
+  writes nothing. SQLite would store the sum as a `REAL`, so the upsert's `WHERE` admits only
+  a value inside the range `counter_range_for_step` computes in Rust (and `typeof` integer);
+  a refused call then reads the row to word its error (best effort, it may be stale). Postgres
+  `BIGINT` addition fails the statement itself (SQLSTATE 22003), and the `WHERE` also refuses
+  a counter row without a number, so no refused call writes.
 - **Expiry.** Every `lur_kv` row has a nullable `expires_at` (epoch ms; `NULL` = never). A row
   with `expires_at <= now` is absent for every op, and `now` is read in Rust (`now_ms`), never
   from the database clock, so SQLite and Postgres agree. Expired rows are deleted when the pool
@@ -455,8 +460,9 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   counter (per VM in app data, or the store's for keyed) and releases it on drop; over
   `--replacer-max-bytes` it runs a GC and, if still over, raises. No shared mutable state
   is reachable from a script besides this keyed registry.
-- **Invariants:** kv counters are integers; `kv.get` returns bytes; `db.tx`/`kv.update` are
-  write transactions; integer steps (`kv.incr`/`decr`, `state.incr`/`decr`) reject fractions.
+- **Invariants:** kv counters are integers and never leave the `i64` range; `kv.get` returns
+  bytes; `db.tx`/`kv.update` are write transactions; integer steps (`kv.incr`/`decr`,
+  `state.incr`/`decr`) reject fractions.
 
 ### SQLite (`storage/sqlite.rs`)
 
