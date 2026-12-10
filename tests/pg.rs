@@ -671,6 +671,67 @@ fn pg_kv_incr_decr_and_integer_guard() {
 }
 
 #[test]
+fn pg_kv_incr_past_the_ends_of_the_range_is_refused() {
+    let Some(rt) = pg_runtime() else { return };
+    let hi = unique("pgmax");
+    let lo = unique("pgmin");
+    let big = unique("pgbig");
+    let expired = unique("pgexp");
+    rt.run(&format!(
+        "local function seed(key, num)\n\
+           lur.kv.delete(key)\n\
+           lur.db.exec('INSERT INTO lur_kv (key, kind, num) VALUES ($1, 1, ' .. num .. ')', key)\n\
+         end\n\
+         local function assert_refused(fn, voice, key)\n\
+           local ok, err = pcall(fn)\n\
+           assert(not ok, 'the call should have raised')\n\
+           err = tostring(err)\n\
+           assert(err:find(voice, 1, true), 'voiced as ' .. voice .. ': ' .. err)\n\
+           assert(err:find('\"' .. key .. '\"', 1, true), 'names the key: ' .. err)\n\
+           assert(err:find('would overflow', 1, true), 'says it would overflow: ' .. err)\n\
+         end\n\
+         seed('{hi}', '9223372036854775806')\n\
+         lur.kv.incr('{hi}', 1)\n\
+         assert(lur.kv.get('{hi}') == '9223372036854775807', 'reaches the largest integer')\n\
+         assert_refused(function() return lur.kv.incr('{hi}', 1) end, 'lur.kv.incr', '{hi}')\n\
+         assert(lur.kv.get('{hi}') == '9223372036854775807', 'value unchanged')\n\
+         lur.kv.incr('{hi}', -1)\n\
+         assert(lur.kv.get('{hi}') == '9223372036854775806', 'steps back from the end')\n\
+         seed('{lo}', '-9223372036854775807')\n\
+         lur.kv.decr('{lo}', 1)\n\
+         assert(lur.kv.get('{lo}') == '-9223372036854775808', 'reaches the smallest integer')\n\
+         assert_refused(function() return lur.kv.decr('{lo}', 1) end, 'lur.kv.decr', '{lo}')\n\
+         assert(lur.kv.get('{lo}') == '-9223372036854775808', 'value unchanged')\n\
+         lur.kv.delete('{big}')\n\
+         lur.kv.incr('{big}', 2000)\n\
+         assert_refused(function() return lur.kv.incr('{big}', 2^63 - 1024) end, 'lur.kv.incr', '{big}')\n\
+         assert(lur.kv.get('{big}') == '2000', 'small counter unchanged by a large step')\n\
+         lur.kv.delete('{expired}')\n\
+         lur.db.exec('INSERT INTO lur_kv (key, kind, num, expires_at) VALUES ($1, 1, 9223372036854775807, 1)', '{expired}')\n\
+         assert(lur.kv.incr('{expired}', 5) == 5, 'an expired counter at the end restarts')\n\
+         lur.kv.delete('{hi}'); lur.kv.delete('{lo}'); lur.kv.delete('{big}'); lur.kv.delete('{expired}')"
+    ))
+    .expect("pg kv incr refuses to overflow");
+}
+
+#[test]
+fn pg_kv_incr_on_a_malformed_counter_row_writes_nothing() {
+    let Some(rt) = pg_runtime() else { return };
+    let k = unique("pgnull");
+    rt.run(&format!(
+        "lur.kv.delete('{k}')\n\
+         lur.db.exec('INSERT INTO lur_kv (key, kind) VALUES ($1, 1)', '{k}')\n\
+         local ok, err = pcall(function() return lur.kv.incr('{k}', 1, {{ ttl_ms = 60000 }}) end)\n\
+         assert(not ok, 'a counter row without a number is refused')\n\
+         assert(tostring(err):find('not an integer', 1, true), tostring(err))\n\
+         local ms, exists = lur.kv.ttl('{k}')\n\
+         assert(ms == nil and exists == true, 'the refused call wrote no expiry')\n\
+         lur.kv.delete('{k}')"
+    ))
+    .expect("pg kv incr refuses a malformed row before writing");
+}
+
+#[test]
 fn pg_kv_ttl_set_add_and_ttl_report() {
     let Some(rt) = pg_runtime() else { return };
     let k = unique("pgttl");

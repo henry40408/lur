@@ -139,7 +139,7 @@ Scripts are Luau source text; precompiled bytecode is refused.
 | `--replacer-max-bytes` | SIZE | `64m` | Cap on live `lur.text.replacer` size: per VM for unkeyed replacers, per process for `opts.key` ones; over it the call raises; `0` = unlimited. |
 | `--state-max-entries` | N | `0` | Cap on `lur.state` entries; only `evictable` ones are dropped for room, otherwise the write raises; `0` = unlimited. |
 | `--state-max-bytes` | SIZE | `0` | Cap on the total size of `lur.state`; same rule; `0` = unlimited. |
-| `--max-concurrency` | N (>= 1) | unbounded | Cap on in-flight `lur.async.*` tasks per VM. |
+| `--max-concurrency` | N (>= 1) | unbounded | Cap on running `lur.async.*` tasks per VM; a task waiting for the tasks of a combinator call (`all`, `map`, ...) of its own is not running. |
 | `--db` | PATH or URL | | SQLite file, `:memory:` (an [in-memory database](#storage-requires---db)) or `postgres://`/`postgresql://` URL backing `lur.db` / `lur.kv`. |
 | `--config` | FILE | | Load a specific config file. Conflicts with `--no-config`. |
 | `--no-config` | — | | Ignore all config — pure strict, zero grants. |
@@ -838,7 +838,7 @@ native to the backend.
 | `delete(key)` | | |
 | `add(key, value)` | bool | atomic set-if-absent |
 | `cas(key, expected, new)` | bool | atomic; `nil` expected = must be absent, `nil` new = delete |
-| `incr` / `decr(key, n?)` | new integer | atomic integer counters, start from 0, step 1 |
+| `incr` / `decr(key, n?)` | new integer | atomic integer counters, start from 0, step 1; raises and leaves the counter as it was when the result would leave the 64-bit integer range |
 | `update(key, fn)` | | atomic read-modify-write; return `nil` to delete |
 | `expire(key, ms)` | bool | |
 | `ttl(key)` | `ms, exists` | |
@@ -869,7 +869,12 @@ Expiry: pass `{ ttl_ms = n }` (positive milliseconds) as the last argument of
 - `map` options: `opts.limit` (integer ≥ 1) caps that call's in-flight tasks;
   `opts.drop_errors` omits failed items instead of failing fast.
 - Lua runs one step at a time; tasks interleave only at I/O awaits.
-- `--max-concurrency` caps in-flight tasks per VM.
+- `--max-concurrency` caps the tasks running at once per VM. A task that calls `all`, `map` or
+  another combinator gives up its slot while it waits for that call's tasks and takes one again
+  before it runs on, so a call nested in a task no longer waits for a slot that its own caller
+  holds. A task that waits on anything else keeps its slot, such as for a `sleep` or I/O, so
+  tasks that wait for one another that way can still use up every slot: for example, followers
+  of a `fetch` whose `fn` needs a slot, or tasks waiting for a `lur.db.tx` lock.
 - A `lur.*` call that has to wait (a sleep, I/O, a combinator, `lur.db.tx`, a `fetch` that
   waits for its `fn` or for another caller's) cannot run inside a coroutine made by
   `coroutine.create` or `coroutine.wrap`, so whether a call waits can depend on other
@@ -1155,7 +1160,10 @@ disables it.
   unless `--timeout` is set. On a `:memory:` database a `lur.db` read waits too, and fails
   with `database is locked` after about 5 s.
 - Cron: UTC only (no timezone setting), in-memory schedule, no missed-run replay, no
-  `@every` interval syntax.
+  `@every` interval syntax. A system clock set back by more than 5 s plus the time since a
+  job last read it (at most a minute) is logged as a warning and restarts the schedule from
+  the new time, so ticks the clock re-reads run again. A smaller step back only delays the
+  next run.
 - Not implemented: streaming response bodies / `lur.http` downloads, multipart bodies
   (`req.valid_body` answers 415; no `req.multipart`), retries, cookie jar, proxies, a
   TLS-verification opt-out, managed migrations, named SQL params,

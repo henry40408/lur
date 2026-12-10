@@ -95,7 +95,7 @@ pub struct RuntimeConfig {
     pub replacers: Arc<crate::capabilities::text::ReplacerStore>,
     /// *serve*: drain window on shutdown before remaining work is aborted.
     pub shutdown_grace: Duration,
-    /// Cap on in-flight `lur.async.*` tasks per VM; `None` is unbounded.
+    /// Cap on running `lur.async.*` tasks per VM; `None` is unbounded.
     pub max_concurrency: Option<usize>,
     /// Chunk name in error positions (`app.lua:2:`); `None` → `script`.
     pub chunk_name: Option<String>,

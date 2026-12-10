@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use lur::runtime::Runtime;
+use lur::runtime::{RunError, Runtime, RuntimeConfig};
 
 #[test]
 fn all_returns_results_in_order() {
@@ -510,4 +510,245 @@ fn uncaught_error_table_from_a_task_reports_its_message() {
         msg.contains("validation failed: must be an integer (got \"x\")"),
         "{msg}"
     );
+}
+
+/// Runs `src` with `--max-concurrency` set to `cap`. A hang ends at the time
+/// limit, which fails the test.
+fn run_capped(cap: usize, src: &str) -> Result<(), RunError> {
+    Runtime::with_config(RuntimeConfig {
+        max_concurrency: Some(cap),
+        ..Default::default()
+    })
+    .expect("runtime builds")
+    .run_with_timeout(src, Duration::from_secs(5))
+}
+
+/// Lua that counts the tasks running at once: `busy(ms)` is one running for `ms`.
+const BUSY_PRELUDE: &str = "\
+    local active, peak = 0, 0\n\
+    local function busy(ms)\n\
+    \tactive = active + 1\n\
+    \tif active > peak then peak = active end\n\
+    \tlur.async.sleep(ms)\n\
+    \tactive = active - 1\n\
+    end\n";
+
+/// `count` tasks that each run `busy(ms)`, as a Lua table constructor.
+fn busy_tasks(count: usize, ms: u64) -> String {
+    format!(
+        "{{{}}}",
+        format!("function() busy({ms}) end,").repeat(count)
+    )
+}
+
+#[test]
+fn nested_all_completes_under_a_cap_of_one() {
+    run_capped(
+        1,
+        "local r = lur.async.all({ function()\n\
+         \treturn lur.async.all({ function() return 1 end, function() return 2 end })\n\
+         end })\n\
+         assert(#r == 1 and #r[1] == 2 and r[1][1] == 1 and r[1][2] == 2, 'inner results')",
+    )
+    .expect("nested all");
+}
+
+#[test]
+fn nested_all_completes_at_every_depth_under_a_small_cap() {
+    let src = "local function level(n)\n\
+               \treturn function()\n\
+               \t\tif n == 0 then return 'leaf' end\n\
+               \t\treturn lur.async.all({ level(n - 1) })[1]\n\
+               \tend\n\
+               end\n\
+               assert(lur.async.all({ level(5) })[1] == 'leaf')";
+    for cap in [1, 2] {
+        run_capped(cap, src).unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+    }
+}
+
+#[test]
+fn nested_map_with_limit_completes_under_a_small_cap() {
+    let src = "local r = lur.async.map({ 1, 2, 3, 4 }, function(n)\n\
+               \tlocal inner = lur.async.map({ 10, 20, 30 }, function(m)\n\
+               \t\tlur.async.sleep(1)\n\
+               \t\treturn n * m\n\
+               \tend, { limit = 2 })\n\
+               \treturn inner[1] + inner[2] + inner[3]\n\
+               end, { limit = 2 })\n\
+               assert(r[1] == 60 and r[2] == 120 and r[3] == 180 and r[4] == 240, 'results')";
+    for cap in [1, 2] {
+        run_capped(cap, src).unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+    }
+}
+
+#[test]
+fn nested_race_any_and_settled_complete_under_a_cap_of_one() {
+    run_capped(
+        1,
+        "local r = lur.async.all({\n\
+         \tfunction() return lur.async.race({ function() return 'r' end }) end,\n\
+         \tfunction()\n\
+         \t\treturn lur.async.any({ function() error('x') end, function() return 'a' end })\n\
+         \tend,\n\
+         \tfunction()\n\
+         \t\treturn lur.async.settled({ function() return 's' end, function() error('boom') end })\n\
+         \tend,\n\
+         })\n\
+         assert(r[1] == 'r' and r[2] == 'a', 'race and any')\n\
+         assert(r[3][1].ok and r[3][1].value == 's' and not r[3][2].ok, 'settled')",
+    )
+    .expect("nested race, any and settled");
+}
+
+#[test]
+fn nested_combinators_with_no_tasks_return_at_once_under_a_cap_of_one() {
+    run_capped(
+        1,
+        "local r = lur.async.all({ function()\n\
+         \treturn #lur.async.all({}) + #lur.async.settled({}) + #lur.async.map({}, print)\n\
+         end })\n\
+         assert(r[1] == 0)",
+    )
+    .expect("empty nested lists");
+}
+
+#[test]
+fn a_nested_failure_reaches_the_parent_task_and_leaves_the_cap_usable() {
+    run_capped(
+        1,
+        "local r = lur.async.all({ function()\n\
+         \tlocal ok, err = pcall(lur.async.all, { function() error('boom') end })\n\
+         \tassert(not ok and string.find(tostring(err), 'boom'), 'the parent sees the error')\n\
+         \treturn lur.async.all({ function() return 'after' end })[1]\n\
+         end })\n\
+         assert(r[1] == 'after')",
+    )
+    .expect("failure is caught by the parent");
+}
+
+#[test]
+fn an_uncaught_nested_failure_fails_the_outer_call() {
+    let err = run_capped(
+        1,
+        "lur.async.all({ function() lur.async.all({ function() error('boom') end }) end })",
+    )
+    .expect_err("the failure propagates");
+    assert!(matches!(err, RunError::Script(_)), "{err}");
+    assert!(err.to_string().contains("boom"), "{err}");
+}
+
+#[test]
+fn nested_tasks_never_run_more_at_once_than_the_cap() {
+    // The first parent's tasks end long before the others', whose tasks then hold the
+    // permits that are free: it must not run on without the one it takes back, or
+    // three tasks would run at once.
+    let src = format!(
+        "{BUSY_PRELUDE}\
+         local function parent(leaves)\n\
+         \treturn function()\n\
+         \t\tbusy(1)\n\
+         \t\tlur.async.all(leaves)\n\
+         \t\tbusy(30)\n\
+         \tend\n\
+         end\n\
+         lur.async.all({{ parent({quick}), parent({slow}), parent({slow}) }})\n\
+         assert(peak == 2, 'peak should be exactly 2, got ' .. peak)",
+        quick = busy_tasks(3, 1),
+        slow = busy_tasks(3, 40),
+    );
+    run_capped(2, &src).expect("nested work under a cap of two");
+}
+
+#[test]
+fn a_task_whose_call_ends_keeps_its_place_ahead_of_tasks_that_wait_for_the_result() {
+    // Two tasks wait for the fetch the first one leads, and its loader fans out. If
+    // the task that ends the fan-out gave its permit to the queue instead of to
+    // the loader, the waiting tasks would take both permits and never let the
+    // leader go on to finish the fetch.
+    let src = "local function loader()\n\
+               \treturn lur.async.all({ function() lur.async.sleep(20) return 1 end })[1]\n\
+               end\n\
+               local function get()\n\
+               \treturn lur.state.fetch('k', { ttl_ms = 60000 }, loader)\n\
+               end\n\
+               local r = lur.async.all({ get, function() return lur.async.all({ get, get }) end })\n\
+               assert(r[1] == 1 and r[2][1] == 1 and r[2][2] == 1, 'every task sees the value')";
+    run_capped(2, src).expect("fetch whose loader fans out");
+}
+
+#[test]
+fn a_call_that_ends_early_still_lets_its_task_take_one_permit_not_two() {
+    // The call ends at the first failure, while another task of it still runs.
+    // The caller takes the permit of the task that failed, not a second one, so
+    // afterwards no more than two tasks run at once.
+    let src = format!(
+        "{BUSY_PRELUDE}\
+         local function parent()\n\
+         \tpcall(lur.async.all, {{\n\
+         \t\tfunction() lur.async.sleep(5) error('boom') end,\n\
+         \t\tfunction() lur.async.sleep(100000) end,\n\
+         \t}})\n\
+         \tbusy(30)\n\
+         end\n\
+         lur.async.all({{ parent, parent, parent }})\n\
+         assert(peak == 2, 'peak should be exactly 2, got ' .. peak)",
+    );
+    run_capped(2, &src).expect("early end");
+}
+
+#[test]
+fn a_cancelled_task_waiting_on_its_tasks_gives_every_permit_back() {
+    // The slow task waits on a child that never ends; the fast task wins the race.
+    // Afterwards exactly two permits must remain: more would let three run at once.
+    let src = format!(
+        "{BUSY_PRELUDE}\
+         local r = lur.async.race({{\n\
+         \tfunction()\n\
+         \t\tlur.async.all({{ function() lur.async.sleep(100000) end }})\n\
+         \t\treturn 'slow'\n\
+         \tend,\n\
+         \tfunction() lur.async.sleep(20) return 'fast' end,\n\
+         }})\n\
+         assert(r == 'fast', 'fast wins')\n\
+         lur.async.all({many})\n\
+         assert(peak == 2, 'two permits remain, got ' .. peak)",
+        many = busy_tasks(6, 5),
+    );
+    run_capped(2, &src).expect("race with a nested loser");
+}
+
+#[test]
+fn a_task_cancelled_while_it_queues_for_a_permit_gives_every_permit_back() {
+    // The only way a call ends without a permit to hand over: its last task lent
+    // its own in a coroutine call that was refused (see ARCHITECTURE.md, "Known
+    // limits"), and ended without one. So `t` queues for a new permit, behind `w`'s
+    // two tasks, which hold both until one fails and cancels `t` there.
+    let src = format!(
+        "{BUSY_PRELUDE}\
+         local resumed = false\n\
+         local ok = pcall(lur.async.all, {{\n\
+         \tfunction()\n\
+         \t\tlur.async.all({{ function()\n\
+         \t\t\tlur.async.sleep(5)\n\
+         \t\t\tpcall(coroutine.wrap(function()\n\
+         \t\t\t\tlur.async.all({{ function() lur.async.sleep(1) end }})\n\
+         \t\t\tend))\n\
+         \t\tend }})\n\
+         \t\tresumed = true\n\
+         \tend,\n\
+         \tfunction()\n\
+         \t\tlur.async.all({{\n\
+         \t\t\tfunction() lur.async.sleep(100000) end,\n\
+         \t\t\tfunction() lur.async.sleep(50) error('boom') end,\n\
+         \t\t}})\n\
+         \tend,\n\
+         }})\n\
+         assert(not ok, 'the failure propagates')\n\
+         assert(not resumed, 'the task waits for a permit and never runs on')\n\
+         lur.async.all({many})\n\
+         assert(peak == 2, 'both permits remain, got ' .. peak)",
+        many = busy_tasks(8, 3),
+    );
+    run_capped(2, &src).expect("cancelled while queueing for a permit");
 }

@@ -31,7 +31,10 @@ use sqlx::sqlite::{
 };
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use super::{ForeignKeys, PurgeClock, Ttl, expiry_at, incr_result, now_ms};
+use super::{
+    ForeignKeys, IncrRefusal, PurgeClock, Ttl, counter_range_for_step, expiry_at, incr_count,
+    now_ms,
+};
 use crate::async_call;
 use crate::capabilities::null;
 pub use memory::MemoryDb;
@@ -529,9 +532,11 @@ impl SqliteBackend {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Atomic upsert-add; a non-integer live value yields no row → error. An
-    /// expired row restarts from `delta`. The expiry is set when the row has
-    /// none (or `renew`), so a counter that predates TTLs heals itself.
+    /// Atomic upsert-add. A live value that is not an integer, or one the step would
+    /// push out of the `i64` range, yields no row and writes nothing → error (`SQLite`
+    /// would store an overflowing sum as a `REAL`). An expired row restarts from
+    /// `delta`. The expiry is set when the row has none (or `renew`), so a counter that
+    /// predates TTLs heals itself.
     pub(crate) async fn kv_incr(
         &self,
         voice: &'static str,
@@ -542,6 +547,7 @@ impl SqliteBackend {
         let now = now_ms();
         let expires_at = expiry_at(now, ttl.map(|t| t.ms));
         let renew = i64::from(ttl.is_some_and(|t| t.renew));
+        let may_hold = counter_range_for_step(delta);
         let row = retry_busy(|| async {
             let upsert = sqlx::query(
                 "INSERT INTO lur_kv (key, value, expires_at) VALUES (?1, ?2, ?3) \
@@ -555,21 +561,56 @@ impl SqliteBackend {
                        THEN COALESCE(excluded.expires_at, lur_kv.expires_at) \
                      ELSE lur_kv.expires_at END \
                  WHERE (lur_kv.expires_at IS NOT NULL AND lur_kv.expires_at <= ?4) \
-                    OR typeof(lur_kv.value) = 'integer' \
+                    OR (typeof(lur_kv.value) = 'integer' \
+                        AND lur_kv.value BETWEEN ?6 AND ?7) \
                  RETURNING value",
             )
             .bind(key.clone())
             .bind(delta)
             .bind(expires_at)
             .bind(now)
-            .bind(renew);
+            .bind(renew)
+            .bind(*may_hold.start())
+            .bind(*may_hold.end());
             cancel::fetch_optional(&self.pool, upsert).await
         })
         .await
         .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
-        let n = incr_result(row, voice)?;
+        let Some(row) = row else {
+            let refusal = self.incr_refusal(voice, &key, now).await?;
+            return Err(refusal.into_error(voice, &key));
+        };
+        let n = incr_count(&row, voice)?;
         self.maybe_purge().await;
         Ok(n)
+    }
+
+    /// Why an incr was refused: the live value of `key` is an integer (so the step
+    /// would overflow it) or is not. A separate read, not part of the refused
+    /// statement, so a concurrent write can make it stale; it only picks the message.
+    /// `now` is the refused statement's own clock, so a row that expires between the
+    /// two statements is still judged as the upsert saw it.
+    async fn incr_refusal(&self, voice: &str, key: &str, now: i64) -> mlua::Result<IncrRefusal> {
+        let select = sqlx::query(
+            "SELECT typeof(value) FROM lur_kv WHERE key = ?1 \
+             AND (expires_at IS NULL OR expires_at > ?2)",
+        )
+        .bind(key.to_owned())
+        .bind(now);
+        let row = cancel::fetch_optional(&self.pool, select)
+            .await
+            .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
+        let Some(row) = row else {
+            return Ok(IncrRefusal::NotInteger);
+        };
+        let stored_type: String = row
+            .try_get(0)
+            .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
+        Ok(if stored_type == "integer" {
+            IncrRefusal::Overflow
+        } else {
+            IncrRefusal::NotInteger
+        })
     }
 
     pub(crate) async fn kv_expire(&self, key: String, ttl_ms: i64) -> mlua::Result<bool> {
@@ -1131,6 +1172,31 @@ mod tests {
                 "row from the cancelled tx must be rolled back"
             );
             tx2.rollback().await;
+        });
+    }
+
+    // The refusal read judges the row at the refused statement's time: a counter that
+    // expires between the two statements is still the overflow the upsert refused.
+    #[test]
+    fn sqlite_incr_refusal_is_judged_at_the_upserts_time() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = max1_backend(dir.path()).await;
+            sqlx::query(
+                "INSERT INTO lur_kv (key, value, expires_at) VALUES ('k', 9223372036854775807, 1000)",
+            )
+            .execute(&backend.pool)
+            .await
+            .unwrap();
+
+            let before_expiry = backend.incr_refusal("lur.kv.incr", "k", 999).await;
+            assert!(matches!(before_expiry, Ok(IncrRefusal::Overflow)));
+            let after_expiry = backend.incr_refusal("lur.kv.incr", "k", 1000).await;
+            assert!(matches!(after_expiry, Ok(IncrRefusal::NotInteger)));
         });
     }
 

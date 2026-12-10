@@ -752,6 +752,43 @@ fn vm_recovers_after_a_timeout() {
 }
 
 #[test]
+fn a_timed_out_handler_gives_the_vms_concurrency_cap_back_whole() {
+    // The timeout lands while a task waits on tasks of its own. The next request on
+    // the same VM must still have exactly the two slots the cap gives: fewer would
+    // run it slowly, more would let three tasks run at once.
+    let s = Server::load(
+        "lur.serve.http('GET', '/stuck', function()\n\
+         \tlur.async.all({ function()\n\
+         \t\tlur.async.all({ function() lur.async.sleep(100000) end })\n\
+         \tend })\n\
+         \treturn {}\n\
+         end)\n\
+         lur.serve.http('GET', '/peak', function()\n\
+         \tlocal active, peak = 0, 0\n\
+         \tlocal function busy()\n\
+         \t\tactive = active + 1\n\
+         \t\tif active > peak then peak = active end\n\
+         \t\tlur.async.sleep(5)\n\
+         \t\tactive = active - 1\n\
+         \tend\n\
+         \tlur.async.all({ busy, busy, busy, busy, busy, busy })\n\
+         \treturn { body = tostring(peak) }\n\
+         end)",
+        RuntimeConfig {
+            per_event_timeout: Some(Duration::from_millis(300)),
+            pool_size: 1,
+            max_concurrency: Some(2),
+            ..Default::default()
+        },
+    )
+    .expect("app loads");
+    assert_eq!(s.dispatch("GET", "/stuck", b"").unwrap().status, 503);
+    let resp = s.dispatch("GET", "/peak", b"").expect("dispatch ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"2");
+}
+
+#[test]
 fn a_timed_out_handler_releases_what_its_nested_tasks_hold() {
     // The timeout lands while the transaction sits in a `lur.async` task.
     // If the deadline interrupt killed mlua's poll loop instead, the task's

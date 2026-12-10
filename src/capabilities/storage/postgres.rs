@@ -37,11 +37,12 @@ use mlua::{Error, Function, Lua, Table, Value};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgPool, PgRow};
 use sqlx::{Column, Postgres, Row, TypeInfo, ValueRef};
 
-use super::{PurgeClock, Ttl, expiry_at, incr_result, now_ms};
+use super::{IncrRefusal, PurgeClock, Ttl, expiry_at, incr_count, now_ms};
 use crate::async_call;
 use crate::capabilities::null;
 
 const SERIALIZATION_FAILURE: &str = "40001";
+const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
 const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
 
 /// Opens `db.tx`. The `SELECT` fixes the isolation level before the script runs.
@@ -68,6 +69,15 @@ fn pg_error_message(ctx: &str, e: &sqlx::Error) -> String {
 
 fn map_pg_error(ctx: &str, e: &sqlx::Error) -> Error {
     Error::runtime(pg_error_message(ctx, e))
+}
+
+/// The error for a failed incr upsert. `num + step` outside `BIGINT` aborts the statement,
+/// so nothing is written; the code is matched, since the message is localized.
+fn incr_error(voice: &str, key: &str, e: &sqlx::Error) -> Error {
+    if has_sqlstate(e, NUMERIC_VALUE_OUT_OF_RANGE) {
+        return IncrRefusal::Overflow.into_error(voice, key);
+    }
+    Error::runtime(format!("{voice}: {e}"))
 }
 
 /// A dynamically-bound Postgres query.
@@ -424,7 +434,8 @@ impl PgBackend {
         }
     }
 
-    /// Atomic upsert-add; a non-counter live value yields no row → error. An
+    /// Atomic upsert-add; a live value that is not a counter yields no row → error. A
+    /// step that overflows `BIGINT` fails the statement, which writes nothing. An
     /// expired row restarts from `delta`. The expiry is set when the row has
     /// none (or `renew`), so a counter that predates TTLs heals itself.
     pub(crate) async fn kv_incr(
@@ -448,18 +459,21 @@ impl PgBackend {
                    THEN COALESCE(excluded.expires_at, lur_kv.expires_at) \
                  ELSE lur_kv.expires_at END \
              WHERE (lur_kv.expires_at IS NOT NULL AND lur_kv.expires_at <= $4) \
-                OR lur_kv.kind = 1 \
+                OR (lur_kv.kind = 1 AND lur_kv.num IS NOT NULL) \
              RETURNING num",
         )
-        .bind(key)
+        .bind(&key)
         .bind(delta)
         .bind(expiry_at(now, ttl.map(|t| t.ms)))
         .bind(now)
         .bind(ttl.is_some_and(|t| t.renew))
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| Error::runtime(format!("{voice}: {e}")))?;
-        let n = incr_result(row, voice)?;
+        .map_err(|e| incr_error(voice, &key, &e))?;
+        let Some(row) = row else {
+            return Err(IncrRefusal::NotInteger.into_error(voice, &key));
+        };
+        let n = incr_count(&row, voice)?;
         self.maybe_purge().await;
         Ok(n)
     }

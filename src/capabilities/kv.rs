@@ -29,6 +29,14 @@
 //! - Sharp edge: forgetting `ttl_ms` on `incr` leaves a counter that never resets until a
 //!   later `incr` supplies one (it is added then, so old counters heal).
 //!
+//! **Counters stay integers.** `incr`/`decr` raise when the result would leave the `i64` range,
+//! and write nothing. The check is inside the one atomic statement, so concurrent calls cannot
+//! together push the counter past the end. `SQLite` does not fail on an integer overflow; it
+//! stores the sum as a `REAL`, so the statement admits only values that leave room for the
+//! step. Postgres `BIGINT` addition raises by itself. Rejected: reading the value first (a race,
+//! or a transaction on every call) and saturating at the end (the caller could not tell a
+//! counter at its limit from one that stopped counting).
+//!
 //! **`kv.ttl` returns `ms, exists`** rather than one three-state value: `nil, false` absent,
 //! `nil, true` no expiry, `ms, true` expiring. One-value callers get a number or `nil` (safe
 //! in arithmetic); Redis's `-1`/`-2` would make `ttl < 1000` true for a missing key.
@@ -265,10 +273,11 @@ fn decr_fn(lua: &Lua, env: &KvEnv) -> mlua::Result<Function> {
         "lur.kv.decr",
         |_, env, (key, n, opts): (String, Value, Option<Table>)| async move {
             let n = argcheck::integer_arg(n, "lur.kv.decr", 2)?;
-            let delta = n
-                .unwrap_or(1)
-                .checked_neg()
-                .ok_or_else(|| Error::runtime("lur.kv.decr: step too large"))?;
+            let delta = n.unwrap_or(1).checked_neg().ok_or_else(|| {
+                Error::runtime(format!(
+                    "lur.kv.decr: step for counter {key:?} would overflow the 64-bit integer range"
+                ))
+            })?;
             let ttl = counter_ttl(opts.as_ref(), "lur.kv.decr")?;
             let backend = env.shared.ensure().await?;
             backend.kv_incr("lur.kv.decr", key, delta, ttl).await
