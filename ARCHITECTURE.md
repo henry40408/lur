@@ -62,7 +62,8 @@ One binary, two modes, one shared core:
 | `src/capabilities/raise.rs` | The one way to raise a *table* as a Lua error (`raising`, or `raising_hot` + `Sentinel` on hot paths), give it a locked `__tostring` metatable (`error_meta`), and recover it after a `lur.async` task flattened it (`recover`). |
 | `src/capabilities/kv.rs` | `lur.kv` over the backend's kv methods; owns the `IN_KV_UPDATE` reentrancy guard. |
 | `src/capabilities/state/resume.rs` | `coroutine.resume`/`wrap`/`running` re-done as Luau C functions: they [cancel a call that waits inside a coroutine](#lurstate) with an error and count resume depth for `fetch` single-flight; uses `unsafe`. |
-| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `memory.rs`, `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/lockdown.rs` | Restricts what script SQL may do on a SQLite connection (authorizer, defensive mode, removed function); uses `unsafe`. With `busy.rs`, `memory.rs`, `watchdog.rs`, `coroutine_cap.rs` and `state/resume.rs`, it holds all the crate's `unsafe` code. |
+| `src/capabilities/storage/sqlite/busy.rs` | The busy handler of a pool connection: [waits for a lock](#sqlite-storagesqliters) as SQLite's own does, but gives up when the call was dropped. Uses `unsafe` to register the handler and in its two callbacks. |
 | `src/capabilities/storage/sqlite/memory.rs` | The in-memory database that `--db :memory:` (or a `file:` URI naming memory) opens: SQLite's `memdb` VFS, one database per `RuntimeConfig` held open by a keeper connection, its size cap, and the classifier of `--db` spellings. Uses `unsafe` for one `sqlite3_file_control` call. |
 | `src/capabilities/storage/sqlite/sqlx_defects.rs` | Refuses the two statements sqlx-sqlite cannot run before they reach it: `$0` (a panic while binding) and a NUL byte (a worker thread that spins). A text scan, not a security check. |
 
@@ -132,6 +133,11 @@ schemas describe far more work than they hold), and each step of an XML path. In
 mode `call_handler` also covers reading the returned response table, which can run script
 code through `__index`. The checks sit between pieces of work (a read of input, a candidate
 element, a value), so each such piece still runs to its end.
+
+Neither layer reaches a statement that `SQLite` runs on a connection's worker thread, which
+a dropped call leaves running. A dropped `lur.db`/`lur.kv` call marks its connection
+abandoned instead, and the connection stops its own statement: while it works, while it
+waits for a lock, and before it commits (see [SQLite](#sqlite-storagesqliters)).
 
 Cancelling a Lua call must run its host futures' drop guards *now* (a `fetch` leader hands off
 in its `Drop`; pooled VMs are reused, not dropped). mlua runs every async host call from a
@@ -499,9 +505,13 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
 - Lock contention has two complementary layers: a 5 s `busy_timeout` waits out ordinary
   write-lock contention; `retry_busy` (5 attempts, full-jitter backoff) covers locks the busy
   handler can't wait on — the WAL pragma on a fresh connection and fail-fast lock upgrades.
-  It wraps single-statement writes (`db.exec`, `kv.add`/`cas`/`incr`/`decr`), `begin`, and
-  `open_pool` (connect + `lur_kv` DDL), i.e. only where no user code has run, so a retry never
-  duplicates a side effect.
+  `retry_busy` wraps single-statement writes (`db.exec`, `kv.add`/`cas`/`incr`/`decr`),
+  `begin`, and `open_pool` (connect + `lur_kv` DDL), i.e. only where no user code has run, so a
+  retry never duplicates a side effect.
+- The `busy_timeout` wait is `storage/sqlite/busy.rs`: the same pauses and total as SQLite's
+  own handler, but in 5 ms slices that look for the abandoned mark (see the cancellation
+  invariant below). `prepare_connection` installs it on every pool connection, and not on the
+  keeper connection of an in-memory database, which runs no SQL.
 - **Invariant: every connection is restricted before use** (`storage/sqlite/lockdown.rs`,
   installed by the pool's `after_connect`), so script SQL stays within the `--db` database:
   `ATTACH`, `DETACH`, `VACUUM INTO` a named file and pragmas with a process-wide or
@@ -520,14 +530,40 @@ awaited, bounded by `--shutdown-grace`. Stragglers are aborted when the runtime 
   SQL used a settings pragma or created something in `temp`.
 - **Invariant: a cancelled call's statement commits nothing** (`storage/sqlite/cancel.rs`).
   Dropping a query future leaves the connection's worker thread running the statement, so
-  dropping it marks the connection abandoned: a progress handler then interrupts a statement
-  between its instructions, and a commit hook refuses to commit. Autocommit statements go through
+  dropping it marks the connection abandoned, and the connection looks for the mark in three
+  places: a progress handler (every 10 instructions) interrupts a statement between its
+  instructions, a commit hook refuses to commit, and the busy handler (`busy.rs`) stops
+  waiting for a lock, so a statement that waits for the write lock fails at once with
+  `database is locked` instead of holding its connection for the rest of the `busy_timeout`.
+  Autocommit statements go through
   `cancel::execute`/`fetch_all`/`fetch_optional`, a script's statements in `db.tx` through
-  `Session::watch`, and an unended `PinnedTransaction` abandons its connection when dropped. A
-  statement run straight on the pool escapes this, as the expired-key sweep does on purpose.
+  `Session::watch`, the statements that open a transaction (`PinnedTransaction::begin`) through
+  `Session::watch` as well, and an unended `PinnedTransaction` abandons its connection when
+  dropped. A statement run straight on the pool escapes this, as the expired-key sweep does on
+  purpose.
   `lockdown::is_reusable` takes the mark back once the worker has finished, and keeps the
   connection if nothing else is left on it. The pool's ping before each use is off, since
   asking a connection for its session is already a round trip.
+  - **Why not `sqlite3_interrupt`.** SQLite looks at it only where it looks at the progress
+    handler, and not while a busy handler sleeps, so it reaches nothing the mark does not,
+    and it does nothing to a statement that has not begun.
+  - **Why a handler of our own.** SQLite's `busy_timeout` handler sleeps for the whole
+    timeout without looking at anything, so a waiter dropped meanwhile kept its connection for
+    up to 5 s and ten of them left the pool empty. Rejected: a shorter `busy_timeout`, which
+    makes writers that have to wait fail. The handler copies SQLite's pauses and total, so
+    contention between writers is as before. `busy.rs` holds the `unsafe` code this takes: the
+    FFI registration and its two callbacks.
+  - **The progress interval is 10 instructions**, not 1000. A statement that calls a slow
+    function for each row is stopped after about that many instructions' worth of rows, and
+    at 1000 that kept a connection busy for over a second. The price is small: on a CPU-bound
+    scan of 5 million rows, 10 is about 2% slower than 1000, and 1 is about 13% slower.
+  - **Known limits.** Neither handler is looked at inside one SQL function call, so a call
+    that builds one huge value (`randomblob(n)`, `replace` over hundreds of MB) runs to its
+    end, bounded by SQLite's value size limit (`SQLITE_MAX_LENGTH`, 1e9 bytes). A script that
+    runs `PRAGMA busy_timeout = n` puts SQLite's handler back on its connection, so a call
+    dropped while it waits for a lock goes on waiting for up to `n` ms. `n` can be as large as
+    2147483647 (about 24.8 days): one call can then hold its connection until the other writer
+    releases the lock, and ten such calls exhaust the pool.
 - **Invariant: a transaction that leaves foreign keys unchecked checks them before commit.**
   `db.tx(fn, { foreign_keys = false })` turns `foreign_keys` off before `BEGIN IMMEDIATE`, the
   only time SQLite takes the change, marking the connection changed so that it is closed.

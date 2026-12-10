@@ -2,6 +2,8 @@
 //! new perf-sensitive path.
 
 use std::hint::black_box;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use lur::runtime::{Runtime, RuntimeConfig};
@@ -152,6 +154,62 @@ fn serve_dispatch_global_loop(c: &mut Criterion) {
     });
 }
 
+/// Calls to `lur.db` and `lur.kv` on a database file and on an in-memory one: the cost of a
+/// statement, which includes what the pool does around it.
+fn sqlite_calls(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let databases = [
+        ("file", dir.path().join("bench.db")),
+        ("memory", PathBuf::from(":memory:")),
+    ];
+    let scripts = [
+        (
+            "db_query_x200",
+            "for i = 1, 200 do lur.db.query('SELECT id, name FROM t WHERE id = ?', i % 100 + 1) end",
+        ),
+        (
+            "db_exec_x200",
+            "for i = 1, 200 do lur.db.exec('UPDATE t SET name = ? WHERE id = ?', 'n', i % 100 + 1) end",
+        ),
+        (
+            "db_tx_x50",
+            "for i = 1, 50 do lur.db.tx(function(tx) \
+               tx.query('SELECT id FROM t WHERE id = ?', i) \
+               tx.exec('UPDATE t SET name = ? WHERE id = ?', 'm', i) end) end",
+        ),
+        ("kv_get_x200", "for _ = 1, 200 do lur.kv.get('hot') end"),
+        (
+            "kv_set_x200",
+            "for i = 1, 200 do lur.kv.set('k' .. i % 20, 'value') end",
+        ),
+    ];
+    let mut group = c.benchmark_group("sqlite_calls");
+    // Shorter than the defaults, which would make these ten add over a minute to every run.
+    group
+        .sample_size(10)
+        .warm_up_time(Duration::from_millis(500))
+        .measurement_time(Duration::from_millis(1500));
+    for (kind, path) in databases {
+        let rt = Runtime::with_config(RuntimeConfig {
+            db_path: Some(path),
+            ..Default::default()
+        })
+        .expect("runtime builds");
+        rt.run(
+            "lur.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)') \
+             for i = 1, 100 do lur.db.exec('INSERT INTO t (id, name) VALUES (?, ?)', i, 'x') end \
+             lur.kv.set('hot', 'value')",
+        )
+        .expect("database is set up");
+        for (name, script) in scripts {
+            group.bench_function(format!("{kind}_{name}"), |b| {
+                b.iter(|| rt.run(black_box(script)).unwrap());
+            });
+        }
+    }
+    group.finish();
+}
+
 /// `lur.html.sanitize` on an article-sized page and on one of about a megabyte.
 fn html_sanitize(c: &mut Criterion) {
     for (name, items) in [("article", 100), ("large_page", 8000)] {
@@ -184,6 +242,7 @@ criterion_group!(
     coroutine_resume_loop,
     serve_dispatch_by_globals,
     serve_dispatch_global_loop,
+    sqlite_calls,
     html_sanitize
 );
 criterion_main!(benches);

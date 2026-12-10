@@ -27,15 +27,11 @@ impl PinnedTransaction {
     pub(super) async fn begin(pool: &SqlitePool, foreign_keys: ForeignKeys) -> sqlx::Result<Self> {
         let mut conn = pool.acquire().await?;
         let session = lockdown::session(&mut conn).await?;
-        if foreign_keys == ForeignKeys::CheckedAtCommit {
-            // Marked first: however this call ends, the pool must not hand the connection on.
-            session.mark_altered();
-            // `SQLite` takes this only outside a transaction.
-            sqlx::raw_sql("PRAGMA foreign_keys = OFF")
-                .execute(&mut *conn)
-                .await?;
-        }
-        session.run_control(&mut conn, "BEGIN IMMEDIATE").await?;
+        // Dropped while it waits for the write lock, the connection is abandoned, which ends
+        // the wait.
+        session
+            .watch(open(&session, &mut conn, foreign_keys))
+            .await?;
         session.enter_transaction();
         Ok(Self {
             conn,
@@ -107,6 +103,23 @@ impl DerefMut for PinnedTransaction {
     }
 }
 
+/// Run the statements that open a transaction on `conn`.
+async fn open(
+    session: &Session,
+    conn: &mut SqliteConnection,
+    foreign_keys: ForeignKeys,
+) -> sqlx::Result<()> {
+    if foreign_keys == ForeignKeys::CheckedAtCommit {
+        // Marked first: however this call ends, the pool must not hand the connection on.
+        session.mark_altered();
+        // `SQLite` takes this only outside a transaction.
+        sqlx::raw_sql("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await?;
+    }
+    session.run_control(conn, "BEGIN IMMEDIATE").await
+}
+
 /// Put a row of `PRAGMA foreign_key_check` into words.
 fn describe_violation(row: &SqliteRow) -> sqlx::Result<String> {
     let table: String = row.try_get(0)?;
@@ -127,4 +140,42 @@ pub(super) fn may_be_cached(sql: &str) -> bool {
     !["savepoint", "release", "rollback"]
         .iter()
         .any(|word| sql.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+
+    use super::super::{contended_pool, hold_write_lock};
+    use super::*;
+
+    // The lock stays held, so only the dropped `begin` can have freed its connection.
+    #[test]
+    fn sqlite_a_begin_dropped_while_waiting_for_the_write_lock_frees_its_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let options = SqliteConnectOptions::new()
+                .filename(dir.path().join("lock.db"))
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal);
+            let pool = contended_pool(options, 2).await;
+            let _writer = hold_write_lock(&pool).await;
+
+            let begin = PinnedTransaction::begin(&pool, ForeignKeys::Enforced);
+            let dropped = tokio::time::timeout(Duration::from_millis(50), begin).await;
+            assert!(dropped.is_err(), "begin waits for the lock");
+
+            let freed = tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await;
+            assert!(
+                freed.is_ok(),
+                "the dropped begin still holds its connection"
+            );
+        });
+    }
 }
