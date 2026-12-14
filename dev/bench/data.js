@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797256935610,
+  "lastUpdate": 1797262428243,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13841,6 +13841,204 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 56202196,
             "range": "± 3083685",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2316687+henry40408@users.noreply.github.com",
+            "name": "Heng-Yi Wu",
+            "username": "henry40408"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "91d035b8ff199654f028a6be99398be7a8d6991c",
+          "message": "chore: group scraper and its shared crates in Dependabot (#305)\n\nselectors 0.43 was released before scraper, which still requires ^0.41, so the catch-all cargo group PRs failed to compile and held back unrelated updates. Put scraper, cssparser, ego-tree, html5ever and selectors in their own group above the catch-all so a mismatch only fails that group's PR.\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T23:27:33+08:00",
+          "tree_id": "f58073fc0f0f98e943e9cd0f7ae92b4e28e0aa65",
+          "url": "https://github.com/henry40408/lur/commit/91d035b8ff199654f028a6be99398be7a8d6991c"
+        },
+        "date": 1797262427430,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 405202,
+            "range": "± 7450",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 6047,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 192202,
+            "range": "± 1880",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 20119980,
+            "range": "± 294550",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3548194,
+            "range": "± 55365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1990315,
+            "range": "± 39039",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 3964163,
+            "range": "± 47934",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 12638677,
+            "range": "± 73814",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2036268,
+            "range": "± 10310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2176790,
+            "range": "± 37138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 52368390,
+            "range": "± 2891200",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1342878,
+            "range": "± 22840",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1511352,
+            "range": "± 19862",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11658,
+            "range": "± 125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12283,
+            "range": "± 183",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16381,
+            "range": "± 175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 303857,
+            "range": "± 3352",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_query_x200",
+            "value": 11223596,
+            "range": "± 154899",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_exec_x200",
+            "value": 11240764,
+            "range": "± 379369",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_tx_x50",
+            "value": 8363439,
+            "range": "± 220082",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_get_x200",
+            "value": 10729771,
+            "range": "± 278467",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_set_x200",
+            "value": 46854557,
+            "range": "± 2479466",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_query_x200",
+            "value": 10891577,
+            "range": "± 173987",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_exec_x200",
+            "value": 10592050,
+            "range": "± 221692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_tx_x50",
+            "value": 8271980,
+            "range": "± 118562",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_get_x200",
+            "value": 10550307,
+            "range": "± 340441",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_set_x200",
+            "value": 12031086,
+            "range": "± 337320",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1324413,
+            "range": "± 24962",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 101331472,
+            "range": "± 880966",
             "unit": "ns/iter"
           }
         ]
