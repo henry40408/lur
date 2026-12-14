@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797262428243,
+  "lastUpdate": 1797263999404,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -14039,6 +14039,204 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 101331472,
             "range": "± 880966",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f42770d406d68f3ef07f29fef5ef5f26cea454e6",
+          "message": "chore(deps): bump the cargo group across 1 directory with 5 updates (#307)\n\nBumps the cargo group with 5 updates in the / directory:\n\n| Package | From | To |\n| --- | --- | --- |\n| [ammonia](https://github.com/rust-ammonia/ammonia) | `4.2.5` | `4.2.6` |\n| [getrandom](https://github.com/rust-random/getrandom) | `0.4.3` | `0.4.4` |\n| [jiff](https://github.com/BurntSushi/jiff) | `1.0.3` | `1.1.0` |\n| [serde_json](https://github.com/serde-rs/json) | `1.0.154` | `1.0.157` |\n| [sha2](https://github.com/RustCrypto/hashes) | `0.11.1` | `0.11.3` |\n\n\n\nUpdates `ammonia` from 4.2.5 to 4.2.6\n- [Release notes](https://github.com/rust-ammonia/ammonia/releases)\n- [Changelog](https://github.com/rust-ammonia/ammonia/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/rust-ammonia/ammonia/compare/v4.2.5...v4.2.6)\n\nUpdates `getrandom` from 0.4.3 to 0.4.4\n- [Changelog](https://github.com/rust-random/getrandom/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/rust-random/getrandom/compare/v0.4.3...v0.4.4)\n\nUpdates `jiff` from 1.0.3 to 1.1.0\n- [Changelog](https://github.com/BurntSushi/jiff/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/BurntSushi/jiff/compare/1.0.3...1.1.0)\n\nUpdates `serde_json` from 1.0.154 to 1.0.157\n- [Release notes](https://github.com/serde-rs/json/releases)\n- [Commits](https://github.com/serde-rs/json/compare/v1.0.154...v1.0.157)\n\nUpdates `sha2` from 0.11.1 to 0.11.3\n- [Commits](https://github.com/RustCrypto/hashes/compare/sha2-v0.11.1...sha2-v0.11.3)\n\n---\nupdated-dependencies:\n- dependency-name: ammonia\n  dependency-version: 4.2.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo\n- dependency-name: getrandom\n  dependency-version: 0.4.4\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo\n- dependency-name: jiff\n  dependency-version: 1.1.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: cargo\n- dependency-name: serde_json\n  dependency-version: 1.0.157\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo\n- dependency-name: sha2\n  dependency-version: 0.11.3\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-14T23:53:02+08:00",
+          "tree_id": "c5d2789c0a25eacb6a79421a9cb07f967d9134d8",
+          "url": "https://github.com/henry40408/lur/commit/f42770d406d68f3ef07f29fef5ef5f26cea454e6"
+        },
+        "date": 1797263998250,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 408354,
+            "range": "± 14876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 6075,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 194256,
+            "range": "± 1740",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 21854654,
+            "range": "± 525901",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 3706181,
+            "range": "± 40467",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 2067950,
+            "range": "± 18455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 4120817,
+            "range": "± 23522",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 13123760,
+            "range": "± 105792",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 2064316,
+            "range": "± 108301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2197852,
+            "range": "± 50058",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 52485439,
+            "range": "± 2488463",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1553561,
+            "range": "± 23879",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1488256,
+            "range": "± 15816",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 11498,
+            "range": "± 375",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 12086,
+            "range": "± 196",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 16382,
+            "range": "± 95",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 308109,
+            "range": "± 3371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_query_x200",
+            "value": 12447392,
+            "range": "± 144340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_exec_x200",
+            "value": 12290352,
+            "range": "± 261354",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_tx_x50",
+            "value": 9062371,
+            "range": "± 322471",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_get_x200",
+            "value": 11832019,
+            "range": "± 272722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_set_x200",
+            "value": 52227597,
+            "range": "± 2122612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_query_x200",
+            "value": 11959818,
+            "range": "± 197289",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_exec_x200",
+            "value": 12519685,
+            "range": "± 641819",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_tx_x50",
+            "value": 9023074,
+            "range": "± 174727",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_get_x200",
+            "value": 11615765,
+            "range": "± 286862",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_set_x200",
+            "value": 12640432,
+            "range": "± 105136",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 1282957,
+            "range": "± 16635",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 103836866,
+            "range": "± 1530470",
             "unit": "ns/iter"
           }
         ]
