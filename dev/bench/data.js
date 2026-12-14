@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796914633804,
+  "lastUpdate": 1797256935610,
   "repoUrl": "https://github.com/henry40408/lur",
   "entries": {
     "lur criterion": [
@@ -13643,6 +13643,204 @@ window.BENCHMARK_DATA = {
             "name": "html_sanitize_large_page",
             "value": 104414797,
             "range": "± 1319335",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "752ec5ca38206380f09f8fa587afa00ce52ea182",
+          "message": "chore(deps): bump taiki-e/install-action (#303)\n\nBumps the github-actions group with 1 update: [taiki-e/install-action](https://github.com/taiki-e/install-action).\n\n\nUpdates `taiki-e/install-action` from 2.90.11 to 2.90.14\n- [Release notes](https://github.com/taiki-e/install-action/releases)\n- [Changelog](https://github.com/taiki-e/install-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/taiki-e/install-action/compare/073e1fd0bc889c9aee68dbaaa927cde1b5653a83...b5eb9569a29786d1a546d194cfecdb4cb75a3814)\n\n---\nupdated-dependencies:\n- dependency-name: taiki-e/install-action\n  dependency-version: 2.90.14\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: github-actions\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-14T21:56:33+08:00",
+          "tree_id": "f663b1499e83814b21b9f5b357969e6db2556007",
+          "url": "https://github.com/henry40408/lur/commit/752ec5ca38206380f09f8fa587afa00ce52ea182"
+        },
+        "date": 1797256934877,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "vm_cold_start",
+            "value": 177544,
+            "range": "± 5229",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "trivial_script",
+            "value": 3288,
+            "range": "± 144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_loop_hook_overhead",
+            "value": 271219,
+            "range": "± 20504",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_map_20k_limit_64",
+            "value": 14020052,
+            "range": "± 301608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_x1000",
+            "value": 2129181,
+            "range": "± 158409",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_race_small_x1000",
+            "value": 1307281,
+            "range": "± 82287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_small_capped_x1000",
+            "value": 2326737,
+            "range": "± 130586",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "async_all_nested_capped_x1000",
+            "value": 7485602,
+            "range": "± 363324",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_hit_x1000",
+            "value": 1241874,
+            "range": "± 47132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "state_fetch_concurrent_miss_x16",
+            "value": 2085464,
+            "range": "± 31087",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "kv_incr_x100",
+            "value": 38065110,
+            "range": "± 1252385",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_wrap_generator_10k",
+            "value": 1062688,
+            "range": "± 38323",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "coroutine_resume_10k",
+            "value": 1405994,
+            "range": "± 53067",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_0_globals",
+            "value": 7171,
+            "range": "± 305",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_10_globals",
+            "value": 7549,
+            "range": "± 122",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_100_globals",
+            "value": 10993,
+            "range": "± 215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "serve_dispatch_global_loop_10k",
+            "value": 322039,
+            "range": "± 7510",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_query_x200",
+            "value": 6524178,
+            "range": "± 601461",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_exec_x200",
+            "value": 6792966,
+            "range": "± 209949",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_db_tx_x50",
+            "value": 4735159,
+            "range": "± 1016208",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_get_x200",
+            "value": 6819554,
+            "range": "± 227824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/file_kv_set_x200",
+            "value": 33757480,
+            "range": "± 694552",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_query_x200",
+            "value": 6114963,
+            "range": "± 281560",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_exec_x200",
+            "value": 6144151,
+            "range": "± 140868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_db_tx_x50",
+            "value": 4613392,
+            "range": "± 375368",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_get_x200",
+            "value": 6410187,
+            "range": "± 204347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "sqlite_calls/memory_kv_set_x200",
+            "value": 6919925,
+            "range": "± 222425",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_article",
+            "value": 710634,
+            "range": "± 46482",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "html_sanitize_large_page",
+            "value": 56202196,
+            "range": "± 3083685",
             "unit": "ns/iter"
           }
         ]
