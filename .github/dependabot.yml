@@ -18,6 +18,17 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # `lur.html` shares these crates' types with `scraper` (see Cargo.toml), so they must
+      # be bumped together. Keeping them in one group means a release of one ahead of
+      # `scraper` fails only this group's PR, not the rest. Groups match first-wins, so this
+      # one has to stay above the `*` group.
+      scraper:
+        patterns:
+          - "scraper"
+          - "cssparser"
+          - "ego-tree"
+          - "html5ever"
+          - "selectors"
       cargo:
         patterns:
           - "*"
